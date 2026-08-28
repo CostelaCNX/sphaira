@@ -2,13 +2,21 @@
 #include <memory>
 #include "app.hpp"
 #include "log.hpp"
+#include "owo.hpp"
+#include "ui/menus/main_menu.hpp"
+#include "utils/core.hpp"
 
 int main(int argc, char** argv) {
     if (!argc || !argv) {
         return 1;
     }
 
+    if (R_FAILED(sphaira::utils::SetCurrentThreadSafeAffinity())) {
+        return 1;
+    }
+
     auto app = std::make_unique<sphaira::App>(argv[0]);
+    app->Push<sphaira::ui::menu::main::MainMenu>();
     app->Loop();
     return 0;
 }
@@ -16,7 +24,7 @@ int main(int argc, char** argv) {
 extern "C" {
 
 void userAppInit(void) {
-    Result rc;
+    sphaira::App::SetBoostMode(true);
 
     // https://github.com/mtheall/ftpd/blob/e27898f0c3101522311f330e82a324861e0e3f7e/source/switch/init.c#L31
     const SocketInitConfig socket_config_application = {
@@ -47,13 +55,12 @@ void userAppInit(void) {
 
     const auto socket_config = is_application ? socket_config_application : socket_config_applet;
 
+    Result rc;
     if (R_FAILED(rc = appletLockExit()))
         diagAbortWithResult(rc);
     if (R_FAILED(rc = socketInitialize(&socket_config)))
         diagAbortWithResult(rc);
     if (R_FAILED(rc = plInitialize(PlServiceType_User)))
-        diagAbortWithResult(rc);
-    if (R_FAILED(rc = psmInitialize()))
         diagAbortWithResult(rc);
     if (R_FAILED(rc = nifmInitialize(NifmServiceType_User)))
         diagAbortWithResult(rc);
@@ -80,10 +87,19 @@ void userAppExit(void) {
     setExit();
     accountExit();
     nifmExit();
-    psmExit();
     plExit();
     socketExit();
+    // NOTE (DMC): prevents exfat corruption.
+    if (auto fs = fsdevGetDeviceFileSystem("sdmc:")) {
+        fsFsCommit(fs);
+    }
+
+    sphaira::App::SetBoostMode(false);
     appletUnlockExit();
+
+    if (sphaira::core_launch_pending()) {
+        svcExitProcess();
+    }
 }
 
 } // extern "C"

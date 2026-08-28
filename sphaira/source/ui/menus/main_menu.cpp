@@ -1,222 +1,552 @@
 #include "ui/menus/main_menu.hpp"
-#include "ui/menus/irs_menu.hpp"
-#include "ui/menus/themezer.hpp"
-#include "ui/menus/ghdl.hpp"
-#include "ui/menus/usb_menu.hpp"
-#include "ui/menus/gc_menu.hpp"
 
 #include "ui/sidebar.hpp"
 #include "ui/popup_list.hpp"
 #include "ui/option_box.hpp"
 #include "ui/progress_box.hpp"
 #include "ui/error_box.hpp"
+#include "ui/scrollable_text.hpp"
+#include "ui/nvg_util.hpp"
+
+#include "ui/menus/homebrew.hpp"
+#include "ui/menus/filebrowser.hpp"
+#include "ui/menus/irs_menu.hpp"
+#include "ui/menus/themezer.hpp"
+#include "ui/menus/ghdl.hpp"
+#include "ui/menus/usb_menu.hpp"
+#include "ui/menus/ftp_menu.hpp"
+#include "ui/menus/mtp_menu.hpp"
+#include "ui/menus/gc_menu.hpp"
+#include "ui/menus/game_menu.hpp"
+#include "ui/menus/save_menu.hpp"
+#include "ui/menus/appstore.hpp"
 
 #include "app.hpp"
 #include "log.hpp"
 #include "download.hpp"
 #include "defines.hpp"
-#include "web.hpp"
 #include "i18n.hpp"
+#include "threaded_file_transfer.hpp"
+#include "nacp_compat.hpp"
 
 #include <cstring>
-#include <minizip/unzip.h>
 #include <yyjson.h>
+#include <iomanip>
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <optional>
+#include <string_view>
 
 namespace sphaira::ui::menu::main {
 namespace {
 
-constexpr const char* GITHUB_URL{"https://api.github.com/repos/ITotalJustice/sphaira/releases/latest"};
+constexpr const char* GITHUB_URL{"https://api.github.com/repos/NaGaa95/sphaira/releases/latest"};
 constexpr fs::FsPath CACHE_PATH{"/switch/sphaira/cache/sphaira_latest.json"};
 
-auto InstallUpdate(ProgressBox* pbox, const std::string url, const std::string version) -> bool {
-    static fs::FsPath zip_out{"/switch/sphaira/cache/update.zip"};
-    constexpr auto chunk_size = 1024 * 512; // 512KiB
+// paths where sphaira can be installed, used when updating
+constexpr const fs::FsPath SPHAIRA_PATHS[]{
+    "/hbmenu.nro",
+    "/switch/sphaira.nro",
+    "/switch/sphaira/sphaira.nro",
+};
 
-    fs::FsNativeSd fs;
-    R_TRY_RESULT(fs.GetFsOpenResult(), false);
+auto Trim(std::string_view value) -> std::string_view {
+    while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front()))) {
+        value.remove_prefix(1);
+    }
+    while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back()))) {
+        value.remove_suffix(1);
+    }
+    return value;
+}
 
-    // 1. download the zip
-    if (!pbox->ShouldExit()) {
-        pbox->NewTransfer("Downloading "_i18n + version);
-        log_write("starting download: %s\n", url.c_str());
+auto Lower(std::string_view value) -> std::string {
+    std::string result{value};
+    std::ranges::transform(result, result.begin(), [](char c){
+        return static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    });
+    return result;
+}
 
-        if (!curl::Api().ToFile(
-            curl::Url{url},
-            curl::Path{zip_out},
-            curl::OnProgress{pbox->OnDownloadProgressCallback()}
-        ).success) {
-            log_write("error with download\n");
-            return false;
+auto EndsWithCaseInsensitive(std::string_view value, std::string_view suffix) -> bool {
+    return value.size() >= suffix.size()
+        && !strncasecmp(value.data() + value.size() - suffix.size(), suffix.data(), suffix.size());
+}
+
+auto IsSphairaNacp(const NacpStruct& nacp) -> bool {
+    for (const auto& language : NacpLanguageEntries(nacp)) {
+        if (!strncasecmp(language.name, "sphaira", 7)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+auto ReadNotes(yyjson_val* value) -> std::string {
+    if (!value) {
+        return {};
+    }
+    if (yyjson_is_str(value)) {
+        const auto text = yyjson_get_str(value);
+        return text ? text : "";
+    }
+    if (!yyjson_is_arr(value)) {
+        return {};
+    }
+
+    std::string notes;
+    size_t index{}, count{};
+    yyjson_val* item{};
+    yyjson_arr_foreach(value, index, count, item) {
+        if (const auto text = yyjson_get_str(item); text && *text) {
+            if (!notes.empty()) {
+                notes += '\n';
+            }
+            notes += "- ";
+            notes += text;
+        }
+    }
+    return notes;
+}
+
+auto ReadLocalizedNotes(yyjson_val* object, std::string_view language) -> std::string {
+    if (!object || !yyjson_is_obj(object)) {
+        return {};
+    }
+
+    auto value = yyjson_obj_getn(object, language.data(), language.size());
+    if (!value && language.find('-') != std::string_view::npos) {
+        const auto base = language.substr(0, language.find('-'));
+        value = yyjson_obj_getn(object, base.data(), base.size());
+    }
+    if (!value) {
+        value = yyjson_obj_get(object, "en");
+    }
+    return ReadNotes(value);
+}
+
+// Supports the language-keyed changelog format used by the supplied NRO. It
+// also accepts an object containing language keys directly, which makes the
+// same format convenient for a GitHub release body.
+auto ParseLocalizedNotesJson(std::string_view input, std::string_view version, std::string_view language) -> std::string {
+    const auto document = yyjson_read(input.data(), input.size(), YYJSON_READ_NOFLAG);
+    if (!document) {
+        return {};
+    }
+    ON_SCOPE_EXIT(yyjson_doc_free(document));
+
+    const auto root = yyjson_doc_get_root(document);
+    if (!root || !yyjson_is_obj(root)) {
+        return {};
+    }
+
+    const auto versions = yyjson_obj_get(root, "versions");
+    if (versions && yyjson_is_arr(versions)) {
+        const auto wanted = App::GetVersionFromString(std::string{version}.c_str());
+        size_t index{}, count{};
+        yyjson_val* entry{};
+        yyjson_arr_foreach(versions, index, count, entry) {
+            const auto version_value = yyjson_obj_get(entry, "version");
+            const auto entry_version = version_value ? yyjson_get_str(version_value) : nullptr;
+            if (!entry_version) {
+                continue;
+            }
+            const auto parsed = App::GetVersionFromString(entry_version);
+            if ((wanted && parsed == wanted) || (!wanted && version == entry_version)) {
+                return ReadLocalizedNotes(entry, language);
+            }
+        }
+        return {};
+    }
+
+    return ReadLocalizedNotes(root, language);
+}
+
+auto ParseLanguageHeading(std::string_view line) -> std::optional<std::string> {
+    line = Trim(line);
+    if (line.starts_with("<!--") && line.ends_with("-->")) {
+        line.remove_prefix(4);
+        line.remove_suffix(3);
+        line = Trim(line);
+        if (const auto colon = line.find(':'); colon != std::string_view::npos
+            && Lower(Trim(line.substr(0, colon))) == "lang") {
+            line = Trim(line.substr(colon + 1));
+        } else {
+            return {};
+        }
+    } else {
+        while (!line.empty() && line.front() == '#') {
+            line.remove_prefix(1);
+        }
+        line = Trim(line);
+        if (line.size() >= 2 && line.front() == '[' && line.back() == ']') {
+            line.remove_prefix(1);
+            line.remove_suffix(1);
         }
     }
 
-    ON_SCOPE_EXIT(fs.DeleteFile(zip_out));
+    auto code = Lower(Trim(line));
+    static constexpr std::array<std::string_view, 15> languages{
+        "en", "ja", "fr", "de", "it", "es", "zh-cn", "ko", "nl",
+        "pt", "ru", "zh-tw", "se", "vi", "uk",
+    };
+    if (std::ranges::find(languages, code) == languages.end()) {
+        return {};
+    }
+    if (code == "zh-cn") return "zh-CN";
+    if (code == "zh-tw") return "zh-TW";
+    return code;
+}
 
-    // 2. extract the zip
+auto LocalizeReleaseNotes(std::string_view notes, std::string_view version) -> std::string {
+    if (notes.empty()) {
+        return "No changelog available."_i18n;
+    }
+
+    const auto language = i18n::GetLanguageCode();
+    if (const auto json_notes = ParseLocalizedNotesJson(notes, version, language); !json_notes.empty()) {
+        return json_notes;
+    }
+
+    // Optional Markdown format:
+    //   ## [en]
+    //   English notes
+    //   ## [fr]
+    //   French notes
+    // Automatic language uses the resolved console language here.
+    std::string selected;
+    std::string english;
+    std::string active_language;
+    bool found_language_section{};
+    for (std::size_t offset{}; offset <= notes.size();) {
+        const auto end = notes.find('\n', offset);
+        const auto line = notes.substr(offset, end == std::string_view::npos ? notes.size() - offset : end - offset);
+        if (const auto heading = ParseLanguageHeading(line)) {
+            active_language = *heading;
+            found_language_section = true;
+        } else if (!active_language.empty()) {
+            auto& output = active_language == language ? selected : (active_language == "en" ? english : selected);
+            if (active_language == language || active_language == "en") {
+                output.append(line);
+                output.push_back('\n');
+            }
+        }
+        if (end == std::string_view::npos) {
+            break;
+        }
+        offset = end + 1;
+    }
+
+    if (found_language_section) {
+        auto result = !selected.empty() ? std::move(selected) : std::move(english);
+        while (!result.empty() && std::isspace(static_cast<unsigned char>(result.back()))) {
+            result.pop_back();
+        }
+        if (!result.empty()) {
+            return result;
+        }
+    }
+    return std::string{notes};
+}
+
+class UpdateInfoMenu final : public MenuBase {
+public:
+    UpdateInfoMenu(std::string version, std::string notes, bool update_available, std::function<void()> on_update)
+    : MenuBase{"Update Checker"_i18n, MenuFlag_None}
+    , m_version{std::move(version)}
+    , m_update_available{update_available}
+    , m_on_update{std::move(on_update)} {
+        SetAction(Button::B, Action{"Back"_i18n, [this](){ SetPop(); }});
+        if (m_update_available) {
+            SetAction(Button::A, Action{"Update Now"_i18n, [this](){
+                if (m_on_update) {
+                    m_on_update();
+                }
+            }});
+        }
+        m_notes = std::make_unique<ScrollableText>(notes, 0.f, 205.f, 385.f, 1000.f, 20.f);
+        SetTitleSubHeading(m_version.empty() ? "v" APP_DISPLAY_VERSION : m_version);
+    }
+
+    auto GetShortTitle() const -> const char* override { return "Update"; }
+
+    void Update(Controller* controller, TouchInfo* touch) override {
+        MenuBase::Update(controller, touch);
+        m_notes->Update(controller, touch);
+    }
+
+    void Draw(NVGcontext* vg, Theme* theme) override {
+        MenuBase::Draw(vg, theme);
+        const auto status = m_update_available ? "New version available"_i18n : "You are already on the latest version."_i18n;
+        gfx::drawText(vg, 110.f, 125.f, 25.f, theme->GetColour(ThemeEntryID_TEXT), status.c_str(), NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
+        gfx::drawText(vg, 110.f, 166.f, 20.f, theme->GetColour(ThemeEntryID_TEXT_INFO), "Changelog"_i18n.c_str(), NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
+        gfx::drawRect(vg, 110.f, 187.f, 1040.f, 1.f, theme->GetColour(ThemeEntryID_LINE_SEPARATOR));
+        m_notes->Draw(vg, theme);
+    }
+
+private:
+    std::string m_version;
+    bool m_update_available{};
+    std::function<void()> m_on_update;
+    std::unique_ptr<ScrollableText> m_notes;
+};
+
+template<typename T>
+auto MiscMenuFuncGenerator(u32 flags) {
+    return std::make_unique<T>(flags);
+}
+
+const MiscMenuEntry MISC_MENU_ENTRIES[] = {
+    { .name = "Homebrew", .title = "Homebrew", .func = MiscMenuFuncGenerator<ui::menu::homebrew::Menu>, .flag = MiscMenuFlag_Shortcut, .info =
+        "The homebrew menu.\n\n"
+        "Allows you to launch, delete and mount homebrew!"},
+
+    { .name = "Appstore", .title = "Appstore", .func = MiscMenuFuncGenerator<ui::menu::appstore::Menu>, .flag = MiscMenuFlag_Shortcut, .info =
+        "Download and update apps.\n\n"
+        "Internet connection required." },
+
+    { .name = "Games", .title = "Games", .func = MiscMenuFuncGenerator<ui::menu::game::Menu>, .flag = MiscMenuFlag_Shortcut, .info =
+        "View all installed games. "
+        "In this menu you can launch, backup, create savedata and much more." },
+
+    { .name = "FileBrowser", .title = "FileBrowser", .func = MiscMenuFuncGenerator<ui::menu::filebrowser::Menu>, .flag = MiscMenuFlag_Shortcut, .info =
+        "Browse files on you SD Card. "
+        "You can move, copy, delete, extract zip, create zip, upload and much more.\n\n"
+        "A connected USB/HDD can be opened by mounting it in the advanced options." },
+
+    { .name = "Saves", .title = "Saves", .func = MiscMenuFuncGenerator<ui::menu::save::Menu>, .flag = MiscMenuFlag_Shortcut, .info =
+        "View save data for each user. "
+        "You can backup and restore saves.\n\n"
+        "Experimental support for backing up system saves is possible." },
+
+    { .name = "Themezer", .title = "Themezer", .func = MiscMenuFuncGenerator<ui::menu::themezer::Menu>, .flag = MiscMenuFlag_Shortcut, .info =
+        "Download themes from themezer.net. "
+        "Themes are downloaded to /themes/sphaira\n"
+        "To install the themes, NXThemesInstaller needs to be installed (can be downloaded via the AppStore)." },
+
+    { .name = "GitHub", .title = "GitHub", .func = MiscMenuFuncGenerator<ui::menu::gh::Menu>, .flag = MiscMenuFlag_Shortcut, .info =
+        "Download releases directly from GitHub. "
+        "Custom entries can be added to /config/sphaira/github" },
+
+#ifdef ENABLE_FTPSRV
+    { .name = "FTP", .title = "FTP Install", .func = MiscMenuFuncGenerator<ui::menu::ftp::Menu>, .flag = MiscMenuFlag_Install, .info =
+        "Install apps via FTP." },
+#endif // ENABLE_FTPSRV
+
+#ifdef ENABLE_LIBHAZE
+    { .name = "MTP", .title = "MTP Install", .func = MiscMenuFuncGenerator<ui::menu::mtp::Menu>, .flag = MiscMenuFlag_Install, .info =
+        "Install apps via MTP." },
+#endif // ENABLE_LIBHAZE
+
+    { .name = "USB", .title = "USB Install", .func = MiscMenuFuncGenerator<ui::menu::usb::Menu>, .flag = MiscMenuFlag_Install, .info =
+        "Install apps via USB.\n\n"
+        "A USB client is required on PC." },
+
+    { .name = "GameCard", .title = "GameCard", .func = MiscMenuFuncGenerator<ui::menu::gc::Menu>, .flag = MiscMenuFlag_Shortcut, .info =
+        "View info on the inserted Game Card (GC). "
+        "You can backup and install the inserted GC. "
+        "To swap GC's, simply remove the old GC and insert the new one. "
+        "You do not need to exit the menu." },
+
+    { .name = "IRS", .title = "IRS (Infrared Joycon Camera)", .func = MiscMenuFuncGenerator<ui::menu::irs::Menu>, .flag = MiscMenuFlag_Shortcut, .info =
+        "InfraRed Sensor (IRS) is the small camera found on right JoyCon." },
+};
+
+auto InstallUpdate(ProgressBox* pbox, const std::string url, const std::string version) -> Result {
+    static const fs::FsPath zip_out{"/switch/sphaira/cache/update.zip"};
+    static const fs::FsPath staged_nro{"/switch/sphaira/cache/update.nro.tmp"};
+    static const fs::FsPath backup_nro{"/switch/sphaira/cache/update.nro.backup"};
+
+    fs::FsNativeSd fs;
+    R_TRY(fs.GetFsOpenResult());
+
+    const auto exe_path = App::GetExePath();
+    const bool direct_nro = EndsWithCaseInsensitive(url, ".nro");
+    const auto& download_path = direct_nro ? staged_nro : zip_out;
+    fs.DeleteFile(staged_nro);
+    fs.DeleteFile(zip_out);
+    fs.DeleteFile(backup_nro);
+    ON_SCOPE_EXIT({
+        fs.DeleteFile(staged_nro);
+        fs.DeleteFile(zip_out);
+    });
+
+    // 1. Download to a staging path. Never overwrite the running executable
+    // before the complete update has been validated.
     if (!pbox->ShouldExit()) {
-        auto zfile = unzOpen64(zip_out);
-        if (!zfile) {
-            log_write("failed to open zip: %s\n", zip_out.s);
+        pbox->NewTransfer(i18n::Reorder("Downloading ", version));
+        log_write("starting download: %s\n", url.c_str());
+
+        const auto result = curl::Api().ToFile(
+            curl::Url{url},
+            curl::Path{download_path},
+            curl::OnProgress{pbox->OnDownloadProgressCallback()}
+        );
+
+        R_UNLESS(result.success, Result_MainFailedToDownloadUpdate);
+    }
+    R_TRY(pbox->ShouldExitResult());
+
+    // 2. Extract only sphaira.nro from archives. Other release files cannot
+    // write to arbitrary SD-card paths during self-update.
+    bool found_exe{direct_nro};
+    if (!direct_nro) {
+        R_TRY(thread::TransferUnzipAll(pbox, zip_out, &fs, "/", [&](const fs::FsPath& name, fs::FsPath& path) -> bool {
+            if (name.ends_with("sphaira.nro")) {
+                path = staged_nro;
+                found_exe = true;
+                return true;
+            }
             return false;
+        }));
+    }
+    R_TRY(pbox->ShouldExitResult());
+    R_UNLESS(found_exe, Result_MainFailedToDownloadUpdate);
+
+    // 3. Validate the embedded NACP and expected release version.
+    NacpStruct staged_nacp{};
+    R_UNLESS(R_SUCCEEDED(nro_get_nacp(staged_nro, staged_nacp)), Result_MainDownloadedUpdateInvalid);
+    R_UNLESS(IsSphairaNacp(staged_nacp), Result_MainDownloadedUpdateInvalid);
+    const auto expected_version = App::GetVersionFromString(version.c_str());
+    const auto staged_version = App::GetVersionFromString(staged_nacp.display_version);
+    R_UNLESS(staged_version && (!expected_version || staged_version == expected_version), Result_MainDownloadedUpdateInvalid);
+
+    // 4. Keep a recovery copy while replacing the running NRO.
+    pbox->NewTransfer("Backing up current version"_i18n);
+    R_TRY(pbox->CopyFile(&fs, exe_path, backup_nro));
+    pbox->NewTransfer("Installing validated update"_i18n);
+    const auto install_result = pbox->CopyFile(&fs, staged_nro, exe_path);
+    if (R_FAILED(install_result)) {
+        log_write("[UPD] install failed, restoring backup\n");
+        const auto restore_result = pbox->CopyFile(&fs, backup_nro, exe_path);
+        if (R_FAILED(restore_result)) {
+            log_write("[UPD] backup restore failed: 0x%X\n", R_VALUE(restore_result));
         }
-        ON_SCOPE_EXIT(unzClose(zfile));
+        R_THROW(Result_MainFailedToInstallUpdate);
+    }
 
-        unz_global_info64 pglobal_info;
-        if (UNZ_OK != unzGetGlobalInfo64(zfile, &pglobal_info)) {
-            return false;
+    // Read the file back from its final location before deleting the backup.
+    // This catches interrupted or corrupted SD-card writes while recovery is
+    // still possible.
+    NacpStruct installed_nacp{};
+    const auto installed_nacp_result = nro_get_nacp(exe_path, installed_nacp);
+    const auto installed_version = R_SUCCEEDED(installed_nacp_result)
+        ? App::GetVersionFromString(installed_nacp.display_version)
+        : 0;
+    if (R_FAILED(installed_nacp_result) || !IsSphairaNacp(installed_nacp) || installed_version != staged_version) {
+        log_write("[UPD] installed update failed verification, restoring backup\n");
+        const auto restore_result = pbox->CopyFile(&fs, backup_nro, exe_path);
+        if (R_FAILED(restore_result)) {
+            log_write("[UPD] backup restore failed: 0x%X\n", R_VALUE(restore_result));
         }
+        R_THROW(Result_MainFailedToInstallUpdate);
+    }
+    fs.DeleteFile(backup_nro);
 
-        for (int i = 0; i < pglobal_info.number_entry; i++) {
-            if (i > 0) {
-                if (UNZ_OK != unzGoToNextFile(zfile)) {
-                    log_write("failed to unzGoToNextFile\n");
-                    return false;
-                }
-            }
-
-            if (UNZ_OK != unzOpenCurrentFile(zfile)) {
-                log_write("failed to open current file\n");
-                return false;
-            }
-            ON_SCOPE_EXIT(unzCloseCurrentFile(zfile));
-
-            unz_file_info64 info;
-            fs::FsPath file_path;
-            if (UNZ_OK != unzGetCurrentFileInfo64(zfile, &info, file_path, sizeof(file_path), 0, 0, 0, 0)) {
-                log_write("failed to get current info\n");
-                return false;
-            }
-
-            if (file_path[0] != '/') {
-                file_path = fs::AppendPath("/", file_path);
-            }
-
-            if (std::strstr(file_path, "sphaira.nro")) {
-                file_path = App::GetExePath();
-            }
-
-            Result rc;
-            if (file_path[strlen(file_path) -1] == '/') {
-                if (R_FAILED(rc = fs.CreateDirectoryRecursively(file_path)) && rc != FsError_PathAlreadyExists) {
-                    log_write("failed to create folder: %s 0x%04X\n", file_path.s, rc);
-                    return false;
-                }
-            } else {
-                Result rc;
-                if (R_FAILED(rc = fs.CreateFile(file_path, info.uncompressed_size, 0)) && rc != FsError_PathAlreadyExists) {
-                    log_write("failed to create file: %s 0x%04X\n", file_path.s, rc);
-                    return false;
-                }
-
-                FsFile f;
-                if (R_FAILED(rc = fs.OpenFile(file_path, FsOpenMode_Write, &f))) {
-                    log_write("failed to open file: %s 0x%04X\n", file_path.s, rc);
-                    return false;
-                }
-                ON_SCOPE_EXIT(fsFileClose(&f));
-
-                if (R_FAILED(rc = fsFileSetSize(&f, info.uncompressed_size))) {
-                    log_write("failed to set file size: %s 0x%04X\n", file_path.s, rc);
-                    return false;
-                }
-
-                std::vector<char> buf(chunk_size);
-                s64 offset{};
-                while (offset < info.uncompressed_size) {
-                    const auto bytes_read = unzReadCurrentFile(zfile, buf.data(), buf.size());
-                    if (bytes_read <= 0) {
-                        // log_write("failed to read zip file: %s\n", inzip.c_str());
-                        return false;
-                    }
-
-                    if (R_FAILED(rc = fsFileWrite(&f, offset, buf.data(), bytes_read, FsWriteOption_None))) {
-                        log_write("failed to write file: %s 0x%04X\n", file_path.s, rc);
-                        return false;
-                    }
-
-                    pbox->UpdateTransfer(offset, info.uncompressed_size);
-                    offset += bytes_read;
+    // 5. Update known secondary installations, but only when their NACP
+    // identifies them as Sphaira.
+    for (const auto& path : SPHAIRA_PATHS) {
+        if (exe_path == path) {
+            continue;
+        }
+        NacpStruct nacp{};
+        if (R_SUCCEEDED(nro_get_nacp(path, nacp))) {
+            if (IsSphairaNacp(nacp)) {
+                pbox->NewTransfer(path);
+                const auto secondary_result = pbox->CopyFile(&fs, staged_nro, path);
+                if (R_FAILED(secondary_result)) {
+                    // The active installation is already valid. A stale or
+                    // locked secondary copy must not turn that success into a
+                    // failed update.
+                    log_write("[UPD] failed to update secondary path %s: 0x%X\n", path.s, R_VALUE(secondary_result));
                 }
             }
         }
     }
 
     log_write("finished update :)\n");
-    return true;
+    R_SUCCEED();
+}
+
+auto CreateCenterMenu(std::string& name_out) -> std::unique_ptr<MenuBase> {
+    const auto name = App::GetApp()->m_center_menu.Get();
+
+    for (auto& e : GetMenuMenuEntries()) {
+        if (e.name == name) {
+            name_out = name;
+            return e.func(MenuFlag_Tab);
+        }
+    }
+
+    name_out = "Homebrew";
+    return std::make_unique<ui::menu::homebrew::Menu>(MenuFlag_Tab);
+}
+
+auto CreateLeftSideMenu(std::string_view center_name, std::string& name_out) -> std::unique_ptr<MenuBase> {
+    const auto name = App::GetApp()->m_left_menu.Get();
+
+    // handle if the user tries to mount the same menu twice.
+    if (name == center_name) {
+        // check if we can mount the default.
+        if (center_name != "FileBrowser") {
+            return std::make_unique<ui::menu::filebrowser::Menu>(MenuFlag_Tab);
+        } else {
+            // otherwise, fallback to center default.
+            return std::make_unique<ui::menu::homebrew::Menu>(MenuFlag_Tab);
+        }
+    }
+
+    for (auto& e : GetMenuMenuEntries()) {
+        if (e.name == name) {
+            name_out = name;
+            return e.func(MenuFlag_Tab);
+        }
+    }
+
+    name_out = "FileBrowser";
+    return std::make_unique<ui::menu::filebrowser::Menu>(MenuFlag_Tab);
+}
+
+// todo: handle center / left menu being the same.
+auto CreateRightSideMenu(std::string_view left_name) -> std::unique_ptr<MenuBase> {
+    const auto name = App::GetApp()->m_right_menu.Get();
+
+    // handle if the user tries to mount the same menu twice.
+    if (name == left_name) {
+        // check if we can mount the default.
+        if (left_name != "AppStore") {
+            return std::make_unique<ui::menu::appstore::Menu>(MenuFlag_Tab);
+        } else {
+            // otherwise, fallback to left side default.
+            return std::make_unique<ui::menu::filebrowser::Menu>(MenuFlag_Tab);
+        }
+    }
+
+    for (auto& e : GetMenuMenuEntries()) {
+        if (e.name == name) {
+            return e.func(MenuFlag_Tab);
+        }
+    }
+
+    return std::make_unique<ui::menu::appstore::Menu>(MenuFlag_Tab);
 }
 
 } // namespace
 
+auto GetMenuMenuEntries() -> std::span<const MiscMenuEntry> {
+    return MISC_MENU_ENTRIES;
+}
+
 MainMenu::MainMenu() {
-    curl::Api().ToFileAsync(
-        curl::Url{GITHUB_URL},
-        curl::Path{CACHE_PATH},
-        curl::Flags{curl::Flag_Cache},
-        curl::StopToken{this->GetToken()},
-        curl::Header{
-            { "Accept", "application/vnd.github+json" },
-        },
-        curl::OnComplete{[this](auto& result){
-            log_write("inside github download\n");
-            m_update_state = UpdateState::Error;
-            ON_SCOPE_EXIT( log_write("update status: %u\n", (u8)m_update_state) );
-
-            if (!result.success) {
-                return false;
-            }
-
-            auto json = yyjson_read_file(CACHE_PATH, YYJSON_READ_NOFLAG, nullptr, nullptr);
-            R_UNLESS(json, false);
-            ON_SCOPE_EXIT(yyjson_doc_free(json));
-
-            auto root = yyjson_doc_get_root(json);
-            R_UNLESS(root, false);
-
-            auto tag_key = yyjson_obj_get(root, "tag_name");
-            R_UNLESS(tag_key, false);
-
-            const auto version = yyjson_get_str(tag_key);
-            R_UNLESS(version, false);
-            if (std::strcmp(APP_VERSION, version) >= 0) {
-                m_update_state = UpdateState::None;
-                return true;
-            }
-
-            auto body_key = yyjson_obj_get(root, "body");
-            R_UNLESS(body_key, false);
-
-            const auto body = yyjson_get_str(body_key);
-            R_UNLESS(body, false);
-
-            auto assets = yyjson_obj_get(root, "assets");
-            R_UNLESS(assets, false);
-
-            auto idx0 = yyjson_arr_get(assets, 0);
-            R_UNLESS(idx0, false);
-
-            auto url_key = yyjson_obj_get(idx0, "browser_download_url");
-            R_UNLESS(url_key, false);
-
-            const auto url = yyjson_get_str(url_key);
-            R_UNLESS(url, false);
-
-            m_update_version = version;
-            m_update_url = url;
-            m_update_description = body;
-            m_update_state = UpdateState::Update;
-            log_write("found url: %s\n", url);
-            log_write("found body: %s\n", body);
-            App::Notify("Update avaliable: "_i18n + m_update_version);
-
-            return true;
-        }
-    });
+    CheckForUpdates(false);
 
     this->SetActions(
         std::make_pair(Button::START, Action{App::Exit}),
+        std::make_pair(Button::SELECT, Action{App::DisplayMenuOptions}),
         std::make_pair(Button::Y, Action{"Menu"_i18n, [this](){
-            auto options = std::make_shared<Sidebar>("Menu Options"_i18n, "v" APP_VERSION_HASH, Sidebar::Side::LEFT);
-            ON_SCOPE_EXIT(App::Push(options));
+            auto options = std::make_unique<Sidebar>("Menu Options"_i18n, "v" APP_DISPLAY_VERSION, Sidebar::Side::LEFT);
+            ON_SCOPE_EXIT(App::Push(std::move(options)));
 
             SidebarEntryArray::Items language_items;
             language_items.push_back("Auto"_i18n);
@@ -226,224 +556,103 @@ MainMenu::MainMenu() {
             language_items.push_back("German"_i18n);
             language_items.push_back("Italian"_i18n);
             language_items.push_back("Spanish"_i18n);
-            language_items.push_back("Chinese"_i18n);
+            language_items.push_back("Chinese (Simplified)"_i18n);
             language_items.push_back("Korean"_i18n);
             language_items.push_back("Dutch"_i18n);
             language_items.push_back("Portuguese"_i18n);
             language_items.push_back("Russian"_i18n);
+            language_items.push_back("Chinese (Traditional)"_i18n);
             language_items.push_back("Swedish"_i18n);
             language_items.push_back("Vietnamese"_i18n);
+            language_items.push_back("Ukrainian"_i18n);
 
-            options->Add(std::make_shared<SidebarEntryCallback>("Theme"_i18n, [this](){
-                SidebarEntryArray::Items theme_items{};
-                const auto theme_meta = App::GetThemeMetaList();
-                for (auto& p : theme_meta) {
-                    theme_items.emplace_back(p.name);
+            // build menus info.
+            std::string menus_info = "Launch one of Sphaira's menus:\n"_i18n;
+            for (auto& e : GetMenuMenuEntries()) {
+                if (e.name == App::GetApp()->m_left_menu.Get()) {
+                    continue;
+                } else if (e.name == App::GetApp()->m_right_menu.Get()) {
+                    continue;
                 }
 
-                auto options = std::make_shared<Sidebar>("Theme Options"_i18n, Sidebar::Side::LEFT);
-                ON_SCOPE_EXIT(App::Push(options));
+                menus_info += "- " + i18n::get(e.title) + "\n";
+            }
+            menus_info += "\nYou can change the left/right menu in the Advanced Options."_i18n;
 
-                options->Add(std::make_shared<SidebarEntryArray>("Select Theme"_i18n, theme_items, [this, theme_items](s64& index_out){
-                    App::SetTheme(index_out);
-                }, App::GetThemeIndex()));
+            options->Add<SidebarEntryCallback>("Menus"_i18n, [](){
+                App::DisplayMenuOptions();
+            },  menus_info);
 
-                options->Add(std::make_shared<SidebarEntryBool>("Music"_i18n, App::GetThemeMusicEnable(), [this](bool& enable){
-                    App::SetThemeMusicEnable(enable);
-                }, "Enabled"_i18n, "Disabled"_i18n));
+            options->Add<SidebarEntryCallback>("Network"_i18n, [this](){
+                auto options = std::make_unique<Sidebar>("Network Options"_i18n, Sidebar::Side::LEFT);
+                ON_SCOPE_EXIT(App::Push(std::move(options)));
 
-                options->Add(std::make_shared<SidebarEntryBool>("12 Hour Time"_i18n, App::Get12HourTimeEnable(), [this](bool& enable){
-                    App::Set12HourTimeEnable(enable);
-                }, "Enabled"_i18n, "Disabled"_i18n));
-            }));
+                options->Add<SidebarEntryCallback>("FTP"_i18n, [](){ App::DisplayFtpOptions(); },
+                    i18n::get("ftp_settings_info",
+                        "Enable / modify the FTP server settings such as port, user/pass and the folders that are shown.\n\n"
+                        "NOTE: Changing any of the options will automatically restart the FTP server when exiting the options menu.")
+                );
 
-            options->Add(std::make_shared<SidebarEntryCallback>("Network"_i18n, [this](){
-                auto options = std::make_shared<Sidebar>("Network Options"_i18n, Sidebar::Side::LEFT);
-                ON_SCOPE_EXIT(App::Push(options));
+                options->Add<SidebarEntryCallback>("MTP"_i18n, [](){ App::DisplayMtpOptions(); },
+                    i18n::get("mtp_settings_info",
+                        "Enable / modify the MTP responder settings such as the folders that are shown.\n\n"
+                        "NOTE: Changing any of the options will automatically restart the MTP server when exiting the options menu.")
+                );
 
-                options->Add(std::make_shared<SidebarEntryBool>("Ftp"_i18n, App::GetFtpEnable(), [this](bool& enable){
-                    App::SetFtpEnable(enable);
-                }, "Enabled"_i18n, "Disabled"_i18n));
+                options->Add<SidebarEntryCallback>("HDD"_i18n, [](){
+                    App::DisplayHddOptions();
+                },  "Enable / modify the HDD mount options."_i18n);
 
-                options->Add(std::make_shared<SidebarEntryBool>("Mtp"_i18n, App::GetMtpEnable(), [this](bool& enable){
-                    App::SetMtpEnable(enable);
-                }, "Enabled"_i18n, "Disabled"_i18n));
-
-                options->Add(std::make_shared<SidebarEntryBool>("Nxlink"_i18n, App::GetNxlinkEnable(), [this](bool& enable){
+                options->Add<SidebarEntryBool>("NXlink"_i18n, App::GetNxlinkEnable(), [](bool& enable){
                     App::SetNxlinkEnable(enable);
-                }, "Enabled"_i18n, "Disabled"_i18n));
+                },  i18n::get("nxlink_enable_info",
+                        "Enable NXlink server to run in the background. "
+                        "NXlink is used to send .nro's from PC to the switch\n\n"
+                        "If you are not a developer, you can disable this option."));
 
-                if (m_update_state == UpdateState::Update) {
-                    options->Add(std::make_shared<SidebarEntryCallback>("Download update: "_i18n + m_update_version, [this](){
-                        App::Push(std::make_shared<ProgressBox>("Downloading "_i18n + m_update_version, [this](auto pbox){
-                            return InstallUpdate(pbox, m_update_url, m_update_version);
-                        }, [this](bool success){
-                            if (success) {
-                                m_update_state = UpdateState::None;
-                                App::Notify("Updated to "_i18n + m_update_version);
-                                App::Push(std::make_shared<OptionBox>(
-                                    "Press OK to restart Sphaira"_i18n, "OK"_i18n, [](auto){
-                                        App::ExitRestart();
-                                    }
-                                ));
-                            } else {
-                                App::Push(std::make_shared<ui::ErrorBox>(MAKERESULT(351, 1), "Failed to download update"_i18n));
-                            }
-                        }, 2));
-                    }));
-                }
-            }));
+            },  i18n::get("network_options_info",
+                    "Toggle FTP, MTP, HDD and NXlink"));
 
-            options->Add(std::make_shared<SidebarEntryArray>("Language"_i18n, language_items, [this](s64& index_out){
+            options->Add<SidebarEntryCallback>("Theme"_i18n, [](){
+                App::DisplayThemeOptions();
+            }, "Customise the look of Sphaira by changing the theme"_i18n);
+
+            options->Add<SidebarEntryArray>("Language"_i18n, language_items, [](s64& index_out){
                 App::SetLanguage(index_out);
-            }, (s64)App::GetLanguage()));
+            }, (s64)App::GetLanguage(),
+                i18n::get("translation_info",
+                    "Change the language.\n\n"
+                    "If your language isn't found, or translations are missing, please consider opening a PR at "
+                    "github.com/ITotalJustice/sphaira"));
 
-            options->Add(std::make_shared<SidebarEntryCallback>("Misc"_i18n, [this](){
-                auto options = std::make_shared<Sidebar>("Misc Options"_i18n, Sidebar::Side::LEFT);
-                ON_SCOPE_EXIT(App::Push(options));
+            options->Add<SidebarEntryCallback>("Advanced Options"_i18n, [](){
+                App::DisplayAdvancedOptions();
+            },  i18n::get("advanced_options_info",
+                    "Change the advanced options. "
+                    "Please view the info boxes to better understand each option."));
 
-                options->Add(std::make_shared<SidebarEntryCallback>("Themezer"_i18n, [](){
-                    App::Push(std::make_shared<menu::themezer::Menu>());
-                }));
+            // Keep update controls in the main options list, directly below
+            // Advanced Options (not inside its submenu).
+            if (m_update_state == UpdateState::Update) {
+                options->Add<SidebarEntryCallback>("Update available: "_i18n + m_update_version, [this](){
+                    ShowUpdateInfo();
+                }, true, "View the changelog and install the available update."_i18n);
+            }
 
-                options->Add(std::make_shared<SidebarEntryCallback>("GitHub"_i18n, [](){
-                    App::Push(std::make_shared<menu::gh::Menu>());
-                }));
+            options->Add<SidebarEntryCallback>("Check for Updates"_i18n, [this](){
+                CheckForUpdates(true);
+            }, true, "Check for Sphaira updates and view the changelog."_i18n);
+        }}
+    ));
 
-                options->Add(std::make_shared<SidebarEntryCallback>("Irs"_i18n, [](){
-                    App::Push(std::make_shared<menu::irs::Menu>());
-                }));
+    std::string center_name;
+    m_centre_menu = CreateCenterMenu(center_name);
+    m_current_menu = m_centre_menu.get();
 
-                if (App::IsApplication()) {
-                    options->Add(std::make_shared<SidebarEntryCallback>("Web"_i18n, [](){
-                        WebShow("https://lite.duckduckgo.com/lite");
-                    }));
-                }
+    std::string left_side_name;
+    m_left_menu = CreateLeftSideMenu(center_name, left_side_name);
 
-                if (App::GetApp()->m_install.Get()) {
-                    options->Add(std::make_shared<SidebarEntryCallback>("Usb Install"_i18n, [](){
-                        App::Push(std::make_shared<menu::usb::Menu>());
-                    }));
-
-                    options->Add(std::make_shared<SidebarEntryCallback>("GameCard Install"_i18n, [](){
-                        App::Push(std::make_shared<menu::gc::Menu>());
-                    }));
-                }
-            }));
-
-            options->Add(std::make_shared<SidebarEntryCallback>("Advanced"_i18n, [this](){
-                auto options = std::make_shared<Sidebar>("Advanced Options"_i18n, Sidebar::Side::LEFT);
-                ON_SCOPE_EXIT(App::Push(options));
-
-                SidebarEntryArray::Items text_scroll_speed_items;
-                text_scroll_speed_items.push_back("Slow"_i18n);
-                text_scroll_speed_items.push_back("Normal"_i18n);
-                text_scroll_speed_items.push_back("Fast"_i18n);
-
-                options->Add(std::make_shared<SidebarEntryBool>("Logging"_i18n, App::GetLogEnable(), [this](bool& enable){
-                    App::SetLogEnable(enable);
-                }, "Enabled"_i18n, "Disabled"_i18n));
-
-                options->Add(std::make_shared<SidebarEntryBool>("Replace hbmenu on exit"_i18n, App::GetReplaceHbmenuEnable(), [this](bool& enable){
-                    App::SetReplaceHbmenuEnable(enable);
-                }, "Enabled"_i18n, "Disabled"_i18n));
-
-                options->Add(std::make_shared<SidebarEntryArray>("Text scroll speed"_i18n, text_scroll_speed_items, [this](s64& index_out){
-                    App::SetTextScrollSpeed(index_out);
-                }, (s64)App::GetTextScrollSpeed()));
-
-                options->Add(std::make_shared<SidebarEntryCallback>("Install options"_i18n, [this](){
-                    auto options = std::make_shared<Sidebar>("Install Options"_i18n, Sidebar::Side::LEFT);
-                    ON_SCOPE_EXIT(App::Push(options));
-
-                    SidebarEntryArray::Items install_items;
-                    install_items.push_back("System memory"_i18n);
-                    install_items.push_back("microSD card"_i18n);
-
-                    options->Add(std::make_shared<SidebarEntryBool>("Enable"_i18n, App::GetInstallEnable(), [this](bool& enable){
-                        App::SetInstallEnable(enable);
-                    }, "Enabled"_i18n, "Disabled"_i18n));
-
-                    options->Add(std::make_shared<SidebarEntryBool>("Show install warning"_i18n, App::GetInstallPrompt(), [this](bool& enable){
-                        App::SetInstallPrompt(enable);
-                    }, "Enabled"_i18n, "Disabled"_i18n));
-
-                    options->Add(std::make_shared<SidebarEntryArray>("Install location"_i18n, install_items, [this](s64& index_out){
-                        App::SetInstallSdEnable(index_out);
-                    }, (s64)App::GetInstallSdEnable()));
-
-                    options->Add(std::make_shared<SidebarEntryBool>("Allow downgrade"_i18n, App::GetApp()->m_allow_downgrade.Get(), [this](bool& enable){
-                        App::GetApp()->m_allow_downgrade.Set(enable);
-                    }, "Enabled"_i18n, "Disabled"_i18n));
-
-                    options->Add(std::make_shared<SidebarEntryBool>("Skip if already installed"_i18n, App::GetApp()->m_skip_if_already_installed.Get(), [this](bool& enable){
-                        App::GetApp()->m_skip_if_already_installed.Set(enable);
-                    }, "Enabled"_i18n, "Disabled"_i18n));
-
-                    options->Add(std::make_shared<SidebarEntryBool>("Ticket only"_i18n, App::GetApp()->m_ticket_only.Get(), [this](bool& enable){
-                        App::GetApp()->m_ticket_only.Set(enable);
-                    }, "Enabled"_i18n, "Disabled"_i18n));
-
-                    options->Add(std::make_shared<SidebarEntryBool>("Patch ticket"_i18n, App::GetApp()->m_patch_ticket.Get(), [this](bool& enable){
-                        App::GetApp()->m_patch_ticket.Set(enable);
-                    }, "Enabled"_i18n, "Disabled"_i18n));
-
-                    options->Add(std::make_shared<SidebarEntryBool>("Skip base"_i18n, App::GetApp()->m_skip_base.Get(), [this](bool& enable){
-                        App::GetApp()->m_skip_base.Set(enable);
-                    }, "Enabled"_i18n, "Disabled"_i18n));
-
-                    options->Add(std::make_shared<SidebarEntryBool>("Skip Patch"_i18n, App::GetApp()->m_skip_patch.Get(), [this](bool& enable){
-                        App::GetApp()->m_skip_patch.Set(enable);
-                    }, "Enabled"_i18n, "Disabled"_i18n));
-
-                    options->Add(std::make_shared<SidebarEntryBool>("Skip addon"_i18n, App::GetApp()->m_skip_addon.Get(), [this](bool& enable){
-                        App::GetApp()->m_skip_addon.Set(enable);
-                    }, "Enabled"_i18n, "Disabled"_i18n));
-
-                    options->Add(std::make_shared<SidebarEntryBool>("Skip data patch"_i18n, App::GetApp()->m_skip_data_patch.Get(), [this](bool& enable){
-                        App::GetApp()->m_skip_data_patch.Set(enable);
-                    }, "Enabled"_i18n, "Disabled"_i18n));
-
-                    options->Add(std::make_shared<SidebarEntryBool>("Skip ticket"_i18n, App::GetApp()->m_skip_ticket.Get(), [this](bool& enable){
-                        App::GetApp()->m_skip_ticket.Set(enable);
-                    }, "Enabled"_i18n, "Disabled"_i18n));
-
-                    options->Add(std::make_shared<SidebarEntryBool>("skip NCA hash verify"_i18n, App::GetApp()->m_skip_nca_hash_verify.Get(), [this](bool& enable){
-                        App::GetApp()->m_skip_nca_hash_verify.Set(enable);
-                    }, "Enabled"_i18n, "Disabled"_i18n));
-
-                    options->Add(std::make_shared<SidebarEntryBool>("Skip RSA header verify"_i18n, App::GetApp()->m_skip_rsa_header_fixed_key_verify.Get(), [this](bool& enable){
-                        App::GetApp()->m_skip_rsa_header_fixed_key_verify.Set(enable);
-                    }, "Enabled"_i18n, "Disabled"_i18n));
-
-                    options->Add(std::make_shared<SidebarEntryBool>("Skip RSA NPDM verify"_i18n, App::GetApp()->m_skip_rsa_npdm_fixed_key_verify.Get(), [this](bool& enable){
-                        App::GetApp()->m_skip_rsa_npdm_fixed_key_verify.Set(enable);
-                    }, "Enabled"_i18n, "Disabled"_i18n));
-
-                    options->Add(std::make_shared<SidebarEntryBool>("Ignore distribution bit"_i18n, App::GetApp()->m_ignore_distribution_bit.Get(), [this](bool& enable){
-                        App::GetApp()->m_ignore_distribution_bit.Set(enable);
-                    }, "Enabled"_i18n, "Disabled"_i18n));
-
-                    options->Add(std::make_shared<SidebarEntryBool>("Convert to standard crypto"_i18n, App::GetApp()->m_convert_to_standard_crypto.Get(), [this](bool& enable){
-                        App::GetApp()->m_convert_to_standard_crypto.Set(enable);
-                    }, "Enabled"_i18n, "Disabled"_i18n));
-
-                    options->Add(std::make_shared<SidebarEntryBool>("Lower master key"_i18n, App::GetApp()->m_lower_master_key.Get(), [this](bool& enable){
-                        App::GetApp()->m_lower_master_key.Set(enable);
-                    }, "Enabled"_i18n, "Disabled"_i18n));
-
-                    options->Add(std::make_shared<SidebarEntryBool>("Lower system version"_i18n, App::GetApp()->m_lower_system_version.Get(), [this](bool& enable){
-                        App::GetApp()->m_lower_system_version.Set(enable);
-                    }, "Enabled"_i18n, "Disabled"_i18n));
-                }));
-            }));
-        }})
-    );
-
-    m_homebrew_menu = std::make_shared<homebrew::Menu>();
-    m_filebrowser_menu = std::make_shared<filebrowser::Menu>(m_homebrew_menu->GetHomebrewList());
-    m_app_store_menu = std::make_shared<appstore::Menu>(m_homebrew_menu->GetHomebrewList());
-    m_current_menu = m_homebrew_menu;
+    m_right_menu = CreateRightSideMenu(left_side_name);
 
     AddOnLRPress();
 
@@ -454,6 +663,166 @@ MainMenu::MainMenu() {
 
 MainMenu::~MainMenu() {
 
+}
+
+void MainMenu::CheckForUpdates(bool show_result) {
+    const auto generation = ++m_update_generation;
+    m_update_state = UpdateState::Pending;
+    if (show_result) {
+        App::Notify("Checking for updates"_i18n);
+    }
+
+    const auto queued = curl::Api().ToFileAsync(
+        curl::Url{GITHUB_URL},
+        curl::Path{CACHE_PATH},
+        curl::Flags{curl::Flag_Cache},
+        curl::StopToken{this->GetToken()},
+        curl::Header{
+            { "Accept", "application/vnd.github+json" },
+            { "X-GitHub-Api-Version", "2022-11-28" },
+        },
+        curl::OnComplete{[this, generation, show_result](auto& result){
+            if (generation != m_update_generation) {
+                return;
+            }
+
+            const bool parsed = result.success && ParseUpdateMetadata(CACHE_PATH);
+            if (!parsed) {
+                m_update_state = UpdateState::Error;
+            }
+            log_write("update status: %u http: %ld\n", static_cast<u8>(m_update_state), result.code);
+
+            if (show_result) {
+                ShowUpdateInfo();
+            } else if (m_update_state == UpdateState::Update) {
+                App::Notify("Update available: "_i18n + m_update_version);
+                App::Notify("Open Menu Options to view the changelog."_i18n);
+            }
+        }}
+    );
+
+    if (!queued) {
+        m_update_state = UpdateState::Error;
+        if (show_result) {
+            ShowUpdateInfo();
+        }
+    }
+}
+
+auto MainMenu::ParseUpdateMetadata(const fs::FsPath& path) -> bool {
+    auto document = yyjson_read_file(path, YYJSON_READ_NOFLAG, nullptr, nullptr);
+    if (!document) {
+        return false;
+    }
+    ON_SCOPE_EXIT(yyjson_doc_free(document));
+
+    const auto root = yyjson_doc_get_root(document);
+    if (!root || !yyjson_is_obj(root)) {
+        return false;
+    }
+
+    const auto tag_value = yyjson_obj_get(root, "tag_name");
+    const auto version = tag_value ? yyjson_get_str(tag_value) : nullptr;
+    if (!version || !*version) {
+        return false;
+    }
+
+    std::string body;
+    if (const auto body_value = yyjson_obj_get(root, "body"); body_value && yyjson_is_str(body_value)) {
+        if (const auto value = yyjson_get_str(body_value)) {
+            body = value;
+        }
+    }
+
+    m_update_version = version;
+    m_update_description = LocalizeReleaseNotes(body, m_update_version);
+    m_update_url.clear();
+
+    if (!App::IsVersionNewer(APP_VERSION, version)) {
+        m_update_state = UpdateState::None;
+        return true;
+    }
+
+    const auto assets = yyjson_obj_get(root, "assets");
+    if (!assets || !yyjson_is_arr(assets)) {
+        return false;
+    }
+
+    int best_score{};
+    size_t index{}, count{};
+    yyjson_val* asset{};
+    yyjson_arr_foreach(assets, index, count, asset) {
+        if (!asset || !yyjson_is_obj(asset)) {
+            continue;
+        }
+        const auto name_value = yyjson_obj_get(asset, "name");
+        const auto url_value = yyjson_obj_get(asset, "browser_download_url");
+        const auto name = name_value ? yyjson_get_str(name_value) : nullptr;
+        const auto url = url_value ? yyjson_get_str(url_value) : nullptr;
+        if (!name || !url || !*url) {
+            continue;
+        }
+
+        const auto lower_name = Lower(name);
+        const bool sphaira_asset = lower_name.find("sphaira") != std::string::npos;
+        int score{};
+        if (EndsWithCaseInsensitive(name, ".nro")) {
+            score = sphaira_asset ? 4 : 3;
+        } else if (EndsWithCaseInsensitive(name, ".zip")) {
+            score = sphaira_asset ? 2 : 1;
+        }
+        if (score > best_score) {
+            best_score = score;
+            m_update_url = url;
+        }
+    }
+
+    if (m_update_url.empty()) {
+        return false;
+    }
+
+    m_update_state = UpdateState::Update;
+    log_write("found update version: %s url: %s\n", m_update_version.c_str(), m_update_url.c_str());
+    return true;
+}
+
+void MainMenu::ShowUpdateInfo() {
+    if (m_update_state == UpdateState::Pending) {
+        App::Notify("Checking for updates"_i18n);
+        return;
+    }
+    if (m_update_state == UpdateState::Error) {
+        App::Push<OptionBox>("Failed to check for updates"_i18n, "OK"_i18n);
+        return;
+    }
+
+    App::Push<UpdateInfoMenu>(
+        m_update_version,
+        m_update_description.empty() ? "No changelog available."_i18n : m_update_description,
+        m_update_state == UpdateState::Update,
+        [this](){ StartUpdateInstall(); }
+    );
+}
+
+void MainMenu::StartUpdateInstall() {
+    if (m_update_state != UpdateState::Update || m_update_url.empty()) {
+        return;
+    }
+
+    App::Push<ProgressBox>(0, "Downloading "_i18n, "Sphaira " + m_update_version, [this](auto pbox) -> Result {
+        return InstallUpdate(pbox, m_update_url, m_update_version);
+    }, [this](Result rc){
+        App::PushErrorBox(rc, "Failed to install update"_i18n);
+        if (R_SUCCEEDED(rc)) {
+            m_update_state = UpdateState::None;
+            App::Notify("Update complete. Restarting Sphaira."_i18n);
+            App::Push<OptionBox>(
+                "Press OK to restart Sphaira"_i18n, "OK"_i18n, [](auto){
+                    App::ExitRestart();
+                }
+            );
+        }
+    });
 }
 
 void MainMenu::Update(Controller* controller, TouchInfo* touch) {
@@ -474,13 +843,13 @@ void MainMenu::OnFocusLost() {
     m_current_menu->OnFocusLost();
 }
 
-void MainMenu::OnLRPress(std::shared_ptr<MenuBase> menu, Button b) {
+void MainMenu::OnLRPress(MenuBase* menu, Button b) {
     m_current_menu->OnFocusLost();
-    if (m_current_menu == m_homebrew_menu) {
+    if (m_current_menu == m_centre_menu.get()) {
         m_current_menu = menu;
         RemoveAction(b);
     } else {
-        m_current_menu = m_homebrew_menu;
+        m_current_menu = m_centre_menu.get();
     }
 
     AddOnLRPress();
@@ -492,17 +861,17 @@ void MainMenu::OnLRPress(std::shared_ptr<MenuBase> menu, Button b) {
 }
 
 void MainMenu::AddOnLRPress() {
-    if (m_current_menu != m_filebrowser_menu) {
-        const auto label = m_current_menu == m_homebrew_menu ? "Files" : "Apps";
+    if (m_current_menu != m_left_menu.get()) {
+        const auto label = m_current_menu == m_centre_menu.get() ? m_left_menu->GetShortTitle() : m_centre_menu->GetShortTitle();
         SetAction(Button::L, Action{i18n::get(label), [this]{
-            OnLRPress(m_filebrowser_menu, Button::L);
+            OnLRPress(m_left_menu.get(), Button::L);
         }});
     }
 
-    if (m_current_menu != m_app_store_menu) {
-        const auto label = m_current_menu == m_homebrew_menu ? "Store" : "Apps";
+    if (m_current_menu != m_right_menu.get()) {
+        const auto label = m_current_menu == m_centre_menu.get() ? m_right_menu->GetShortTitle() : m_centre_menu->GetShortTitle();
         SetAction(Button::R, Action{i18n::get(label), [this]{
-            OnLRPress(m_app_store_menu, Button::R);
+            OnLRPress(m_right_menu.get(), Button::R);
         }});
     }
 }

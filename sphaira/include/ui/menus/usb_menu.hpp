@@ -8,8 +8,10 @@ namespace sphaira::ui::menu::usb {
 enum class State {
     // not connected.
     None,
+    // just connected, waiting for file list.
+    Connected_WaitForFileList,
     // just connected, starts the transfer.
-    Connected,
+    Connected_StartingTransfer,
     // set whilst transfer is in progress.
     Progress,
     // set when the transfer is finished.
@@ -19,25 +21,22 @@ enum class State {
 };
 
 struct Menu final : MenuBase {
-    Menu();
+    Menu(u32 flags);
     ~Menu();
 
+    auto GetShortTitle() const -> const char* override { return "USB"; };
     void Update(Controller* controller, TouchInfo* touch) override;
     void Draw(NVGcontext* vg, Theme* theme) override;
-    void OnFocusGained() override;
 
-// this should be private
-// private:
-    std::shared_ptr<yati::source::Usb> m_usb_source{};
+    void ThreadFunction();
+
+private:
+    std::unique_ptr<yati::source::Usb> m_usb_source{};
     bool m_was_mtp_enabled{};
 
     Thread m_thread{};
-    Mutex m_mutex{};
-    // the below are shared across threads, lock with the above mutex!
-    State m_state{State::None};
-    bool m_usb_has_connection{};
-    u32 m_usb_speed{};
-    u32 m_usb_count{};
+    std::atomic<State> m_state{State::None};
+    std::vector<std::string> m_names{};
 };
 
 } // namespace sphaira::ui::menu::usb

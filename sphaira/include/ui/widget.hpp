@@ -5,15 +5,19 @@
 #include <memory>
 #include <map>
 #include <unordered_map>
+#include <concepts>
 
 namespace sphaira::ui {
 
 struct uiButton final : Object {
-    uiButton(Button button, Action action) : m_button{button}, m_action{action} {}
+    uiButton(Button button, const std::string& button_str, const std::string& action_str);
+    uiButton(Button button, const std::string& action_str);
+
     auto Draw(NVGcontext* vg, Theme* theme) -> void override;
 
     Button m_button;
-    Action m_action;
+    std::string m_button_str;
+    std::string m_action_str;
     Vec4 m_button_pos{};
     Vec4 m_hint_pos{};
 };
@@ -44,8 +48,8 @@ struct Widget : public Object {
     }
 
     auto HasAction(Button button) const -> bool;
-    void SetAction(Button button, Action action);
-    void SetActions(std::same_as<std::pair<Button, Action>> auto ...args) {
+    void SetAction(Button button, const Action& action);
+    void SetActions(std::same_as<std::pair<Button, Action>> auto&& ...args) {
         const std::array list = {args...};
         for (const auto& [button, action] : list) {
             SetAction(button, action);
@@ -60,6 +64,12 @@ struct Widget : public Object {
 
     void RemoveActions() {
         m_actions.clear();
+    }
+
+    void RemoveActions(const Actions& actions) {
+        for (auto& e : actions) {
+            RemoveAction(e.first);
+        }
     }
 
     auto FireAction(Button button, u8 type = ActionType::DOWN) -> bool;
@@ -77,11 +87,16 @@ struct Widget : public Object {
     }
 
     auto GetUiButtons() const -> uiButtons;
+    static void SetupUiButtons(uiButtons& buttons, const Vec2& button_pos = {1220, 675});
+    static auto GetUiButtons(const Actions& actions, const Vec2& button_pos = {1220, 675}) -> uiButtons;
 
     Actions m_actions{};
     Vec2 m_button_pos{1220, 675};
     bool m_focus{false};
     bool m_pop{false};
 };
+
+template<typename T>
+concept DerivedFromWidget = std::is_base_of_v<Widget, T>;
 
 } // namespace sphaira::ui

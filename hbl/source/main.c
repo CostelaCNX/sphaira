@@ -1,10 +1,9 @@
 #include <switch.h>
 #include <string.h>
-#include <stdlib.h>
 
 #define EXIT_DETECTION_STR "if this isn't replaced i will exit :)"
 
-// this uses 3-4KiB more than nx-hbloader.
+// this uses 16KiB less than nx-hbloader.
 static char g_argv[2048] = {0};
 // this can and will be modified by libnx if launched nro calls envSetNextLoad().
 static char g_nextArgv[2048] = {0};
@@ -37,6 +36,15 @@ Result g_lastRet = 0;
 
 void NX_NORETURN nroEntrypointTrampoline(const ConfigEntry* entries, u64 handle, u64 entrypoint);
 
+static Result restoreMainThreadAffinity(void) {
+    u64 core_mask = 0;
+    Result rc = svcGetInfo(&core_mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0);
+    if (R_FAILED(rc))
+        return rc;
+
+    return svcSetThreadCoreMask(CUR_THREAD_HANDLE, -1, core_mask);
+}
+
 static void fix_nro_path(char* path) {
     // hbmenu prefixes paths with sdmc: which fsFsOpenFile won't like
     if (!strncmp(path, "sdmc:/", 6)) {
@@ -47,7 +55,7 @@ static void fix_nro_path(char* path) {
 
 // Credit to behemoth
 // SOURCE: https://github.com/HookedBehemoth/nx-hbloader/commit/7f8000a41bc5e8a6ad96a097ef56634cfd2fabcb
-static NX_NORETURN void selfExit(void) {
+static void NX_NORETURN selfExit(void) {
     Result rc = smInitialize();
     if (R_FAILED(rc))
         goto fail0;
@@ -162,7 +170,8 @@ static void getOwnProcessHandle(void) {
         diagAbortWithResult(MAKERESULT(Module_HomebrewLoader, 12));
 
     Thread t;
-    rc = threadCreate(&t, &procHandleReceiveThread, (void*)(uintptr_t)server_handle, NULL, 0x1000, 0x20, 0);
+    u8* stack = g_heapAddr;
+    rc = threadCreate(&t, &procHandleReceiveThread, (void*)(uintptr_t)server_handle, stack, 0x1000, 0x20, 0);
     if (R_FAILED(rc))
         diagAbortWithResult(MAKERESULT(Module_HomebrewLoader, 10));
 
@@ -220,6 +229,55 @@ static void getCodeMemoryCapability(void) {
         // This kernel is too old to support CodeMemory syscalls.
         g_codeMemoryCapability = CodeMemoryUnavailable;
     }
+}
+
+static const romfs_file* findRomfsFile(const u8* table, u64 table_size, const romfs_dir* dir, const char* name) {
+    u32 offset = dir->childFile;
+    const size_t name_len = strlen(name);
+
+    while (offset != UINT32_MAX) {
+        if (offset > table_size || table_size - offset < sizeof(romfs_file))
+            return NULL;
+
+        const romfs_file* file = (const romfs_file*)(table + offset);
+        if (file->nameLen > table_size - offset - sizeof(romfs_file))
+            return NULL;
+
+        if (file->nameLen == name_len && !memcmp(file->name, name, name_len))
+            return file;
+
+        offset = file->sibling;
+    }
+
+    return NULL;
+}
+
+static bool readRomfsFile(FsStorage* storage, const romfs_header* header, const u8* table, u64 table_size, const romfs_dir* dir, const char* name, void* out, size_t out_size) {
+    const romfs_file* file = findRomfsFile(table, table_size, dir, name);
+    if (!file || file->dataSize > out_size)
+        return false;
+
+    return R_SUCCEEDED(fsStorageRead(storage, header->fileDataOff + file->dataOff, out, file->dataSize));
+}
+
+static Result restoreProgramPath(NcmStorageId storage_id, u64 program_id, const char* path) {
+    Result rc = smInitialize();
+    if (R_FAILED(rc))
+        return rc;
+
+    rc = lrInitialize();
+    if (R_SUCCEEDED(rc)) {
+        LrLocationResolver resolver;
+        rc = lrOpenLocationResolver(storage_id, &resolver);
+        if (R_SUCCEEDED(rc)) {
+            rc = lrLrRedirectProgramPath(&resolver, program_id, path);
+            serviceClose(&resolver.s);
+        }
+        lrExit();
+    }
+
+    smExit();
+    return rc;
 }
 
 void NX_NORETURN loadNro(void) {
@@ -290,10 +348,10 @@ void NX_NORETURN loadNro(void) {
             diagAbortWithResult(rc);
         }
 
-        u8* romfs_dirs = malloc(romfs_header.dirTableSize); // should be 1 entry ("/")
-        u8* romfs_files = malloc(romfs_header.fileTableSize); // should be 2 entries (argv and nro)
+        u8 romfs_dirs[1024 * 2]; // should be 1 entry ("/")
+        u8 romfs_files[1024 * 4];
 
-        if (!romfs_dirs || !romfs_files) {
+        if (romfs_header.dirTableSize > sizeof(romfs_dirs) || romfs_header.fileTableSize > sizeof(romfs_files)) {
             diagAbortWithResult(MAKERESULT(Module_HomebrewLoader, LibnxError_OutOfMemory));
         }
 
@@ -306,23 +364,37 @@ void NX_NORETURN loadNro(void) {
         }
 
         const romfs_dir* dir = (const romfs_dir*)romfs_dirs;
-        const romfs_file* next_argv_file = (const romfs_file*)(romfs_files + dir->childFile);
-        const romfs_file* next_nro_file = (const romfs_file*)(romfs_files + next_argv_file->sibling);
+        if (!readRomfsFile(&s, &romfs_header, romfs_files, romfs_header.fileTableSize, dir, "nextArgv", g_nextArgv, sizeof(g_nextArgv) - 1) ||
+            !readRomfsFile(&s, &romfs_header, romfs_files, romfs_header.fileTableSize, dir, "nextNroPath", g_nextNroPath, sizeof(g_nextNroPath) - 1))
+            diagAbortWithResult(MAKERESULT(Module_HomebrewLoader, 44));
 
-        if (R_FAILED(rc = fsStorageRead(&s, romfs_header.fileDataOff + next_argv_file->dataOff, g_nextArgv, next_argv_file->dataSize))) {
-            diagAbortWithResult(rc);
-        }
+        char return_argv[sizeof(g_defaultArgv)] = {0};
+        char return_nro_path[sizeof(g_defaultNroPath)] = {0};
+        const bool has_return =
+            readRomfsFile(&s, &romfs_header, romfs_files, romfs_header.fileTableSize, dir, "returnArgv", return_argv, sizeof(return_argv) - 1) &&
+            readRomfsFile(&s, &romfs_header, romfs_files, romfs_header.fileTableSize, dir, "returnNroPath", return_nro_path, sizeof(return_nro_path) - 1);
 
-        if (R_FAILED(rc = fsStorageRead(&s, romfs_header.fileDataOff + next_nro_file->dataOff, g_nextNroPath, next_nro_file->dataSize))) {
-            diagAbortWithResult(rc);
-        }
+        NcmStorageId redirect_storage = NcmStorageId_None;
+        u64 redirect_program_id = 0;
+        char redirect_path[FS_MAX_PATH] = {0};
+        const bool has_redirect =
+            readRomfsFile(&s, &romfs_header, romfs_files, romfs_header.fileTableSize, dir, "redirectStorage", &redirect_storage, sizeof(redirect_storage)) &&
+            readRomfsFile(&s, &romfs_header, romfs_files, romfs_header.fileTableSize, dir, "redirectProgramId", &redirect_program_id, sizeof(redirect_program_id)) &&
+            readRomfsFile(&s, &romfs_header, romfs_files, romfs_header.fileTableSize, dir, "redirectPath", redirect_path, sizeof(redirect_path) - 1);
 
-        free(romfs_dirs);
-        free(romfs_files);
         fsStorageClose(&s);
 
-        strcpy(g_defaultNroPath, g_nextNroPath);
-        strcpy(g_defaultArgv, g_nextArgv);
+        if (has_redirect && R_FAILED(rc = restoreProgramPath(redirect_storage, redirect_program_id, redirect_path)))
+            diagAbortWithResult(rc);
+
+        if (has_return) {
+            strcpy(g_defaultNroPath, return_nro_path);
+            strcpy(g_defaultArgv, return_argv);
+        } else {
+            strcpy(g_defaultNroPath, g_nextNroPath);
+            strcpy(g_defaultArgv, g_nextArgv);
+        }
+
     }
 
     {
@@ -337,40 +409,24 @@ void NX_NORETURN loadNro(void) {
         }
 
         uint8_t *nrobuf = (uint8_t*) g_heapAddr;
-
         NroStart*  start  = (NroStart*)  (nrobuf + 0);
         header = (NroHeader*) (nrobuf + sizeof(NroStart));
-        uint8_t*   rest   = (uint8_t*)   (nrobuf + sizeof(NroStart) + sizeof(NroHeader));
 
         FsFileSystem fs;
-        FsFile f;
-        u64 bytes_read = 0;
-        s64 offset = 0;
-
         if (R_FAILED(rc = fsOpenSdCardFileSystem(&fs))) {
             diagAbortWithResult(rc);
         }
 
         // don't fatal if we don't find the nro, exit to menu
+        FsFile f;
         if (R_FAILED(rc = fsFsOpenFile(&fs, fixedNextNroPath, FsOpenMode_Read, &f))) {
             diagAbortWithResult(rc);
         }
 
-        if (R_FAILED(rc = fsFileRead(&f, offset, start, sizeof(*start), FsReadOption_None, &bytes_read)) ||
-            bytes_read != sizeof(*start)) {
-            diagAbortWithResult(rc);
-        }
-        offset += sizeof(*start);
-
-        if (R_FAILED(rc = fsFileRead(&f, offset, header, sizeof(*header), FsReadOption_None, &bytes_read)) ||
-            bytes_read != sizeof(*header) || header->magic != NROHEADER_MAGIC) {
-            diagAbortWithResult(rc);
-        }
-        offset += sizeof(*header);
-
-        const size_t rest_size = header->size - (sizeof(NroStart) + sizeof(NroHeader));
-        if (R_FAILED(rc = fsFileRead(&f, offset, rest, rest_size, FsReadOption_None, &bytes_read)) ||
-            bytes_read != rest_size) {
+        u64 bytes_read;
+        if (R_FAILED(rc = fsFileRead(&f, 0, start, g_heapSize, FsReadOption_None, &bytes_read)) ||
+            header->magic != NROHEADER_MAGIC ||
+            bytes_read < sizeof(*start) + sizeof(*header) + header->size) {
             diagAbortWithResult(rc);
         }
 
@@ -488,6 +544,10 @@ void NX_NORETURN loadNro(void) {
 
     // write exit detection
     strcpy(g_nextArgv, EXIT_DETECTION_STR);
+
+    if (R_FAILED(rc = restoreMainThreadAffinity()))
+        diagAbortWithResult(rc);
+
     // jump to trampoline.s
     nroEntrypointTrampoline(&entries[0], -1, g_nroAddr);
 }
@@ -513,13 +573,11 @@ bool __nx_fsdev_support_cwd = false;
 // u32 __nx_applet_exit_mode = 0;
 
 void __libnx_initheap(void) {
-    static char g_innerheap[0x4000];
-
     extern char* fake_heap_start;
     extern char* fake_heap_end;
 
-    fake_heap_start = &g_innerheap[0];
-    fake_heap_end   = &g_innerheap[sizeof(g_innerheap)];
+    fake_heap_start = NULL;
+    fake_heap_end   = NULL;
 }
 
 void __appInit(void) {
@@ -557,7 +615,20 @@ void __appExit(void) {
 
 }
 
+// exit() effectively never gets called, so let's stub it out.
 void __wrap_exit(void) {
-    // exit() effectively never gets called, so let's stub it out.
     diagAbortWithResult(MAKERESULT(Module_HomebrewLoader, 39));
+}
+
+// stub alloc calls as they're not used (saves 4KiB).
+void* __libnx_alloc(size_t size) {
+    diagAbortWithResult(MAKERESULT(Module_HomebrewLoader, 40));
+}
+
+void* __libnx_aligned_alloc(size_t alignment, size_t size) {
+    diagAbortWithResult(MAKERESULT(Module_HomebrewLoader, 41));
+}
+
+void __libnx_free(void* p) {
+    diagAbortWithResult(MAKERESULT(Module_HomebrewLoader, 43));
 }

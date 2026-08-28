@@ -1,21 +1,116 @@
 #include "app.hpp"
 #include "log.hpp"
 #include "fs.hpp"
+
 #include "ui/menus/homebrew.hpp"
+#include "ui/forwarder_editor.hpp"
+#include "ui/menus/filebrowser.hpp"
+
 #include "ui/sidebar.hpp"
 #include "ui/error_box.hpp"
 #include "ui/option_box.hpp"
 #include "ui/progress_box.hpp"
 #include "ui/nvg_util.hpp"
+
+#include "utils/devoptab.hpp"
+#include "utils/profile.hpp"
+#include "utils/core.hpp"
+
 #include "owo.hpp"
 #include "defines.hpp"
 #include "i18n.hpp"
+#include "image.hpp"
 
 #include <minIni.h>
 #include <utility>
+#include <algorithm>
+#include <optional>
 
 namespace sphaira::ui::menu::homebrew {
 namespace {
+
+Menu* g_menu{};
+std::atomic_bool g_change_signalled{};
+constexpr const char* SEARCH_PATHS_INI_SECTION = "homebrew_paths";
+
+auto NormalizeSearchPath(const fs::FsPath& input) -> std::optional<fs::FsPath> {
+    const std::string_view path{input};
+    if (path.empty() || path.front() != '/' || path.size() >= PATH_MAX) {
+        return std::nullopt;
+    }
+
+    std::string normalized;
+    normalized.reserve(path.size());
+    for (const auto c : path) {
+        if (c != '/' || normalized.empty() || normalized.back() != '/') {
+            normalized.push_back(c);
+        }
+    }
+    while (normalized.size() > 1 && normalized.back() == '/') {
+        normalized.pop_back();
+    }
+
+    std::string_view components{normalized};
+    while (!components.empty()) {
+        const auto slash = components.find('/');
+        const auto component = components.substr(0, slash);
+        if (component == "." || component == "..") {
+            return std::nullopt;
+        }
+        if (slash == std::string_view::npos) {
+            break;
+        }
+        components.remove_prefix(slash + 1);
+    }
+
+    return fs::FsPath{normalized};
+}
+
+auto LoadSearchPaths() -> std::vector<fs::FsPath> {
+    std::vector<fs::FsPath> paths;
+    ini_browse([](const mTCHAR* section, const mTCHAR*, const mTCHAR* value, void* user_data) -> int {
+        if (std::strcmp(section, SEARCH_PATHS_INI_SECTION) || !value) {
+            return 1;
+        }
+
+        auto& paths = *static_cast<std::vector<fs::FsPath>*>(user_data);
+        const auto path = NormalizeSearchPath(value);
+        if (!path || *path == "/" || *path == "/switch") {
+            return 1;
+        }
+
+        if (std::ranges::none_of(paths, [&path](const auto& entry){ return entry == *path; })) {
+            paths.emplace_back(*path);
+        }
+        return 1;
+    }, &paths, App::CONFIG_PATH);
+    return paths;
+}
+
+auto SaveSearchPaths(const std::vector<fs::FsPath>& paths) -> bool {
+    if (!ini_puts(SEARCH_PATHS_INI_SECTION, nullptr, nullptr, App::CONFIG_PATH)) {
+        return false;
+    }
+
+    for (std::size_t i = 0; i < paths.size(); ++i) {
+        const auto key = "path_" + std::to_string(i);
+        if (!ini_puts(SEARCH_PATHS_INI_SECTION, key.c_str(), paths[i], App::CONFIG_PATH)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void AppendUniqueEntries(std::vector<NroEntry>& entries, std::vector<NroEntry>& scanned) {
+    for (auto& entry : scanned) {
+        const auto found = std::ranges::any_of(entries, [&entry](const auto& current){
+            return current.path == entry.path;
+        });
+        if (!found) {
+            entries.emplace_back(std::move(entry));
+        }
+    }
+}
 
 auto GenerateStarPath(const fs::FsPath& nro_path) -> fs::FsPath {
     fs::FsPath out{};
@@ -24,144 +119,117 @@ auto GenerateStarPath(const fs::FsPath& nro_path) -> fs::FsPath {
     return out;
 }
 
+void FreeEntry(NVGcontext* vg, NroEntry& e) {
+    nvgDeleteImage(vg, e.image);
+    e.image = 0;
+}
+
 } // namespace
 
-Menu::Menu() : MenuBase{"Homebrew"_i18n} {
+void SignalChange() {
+    g_change_signalled = true;
+}
+
+auto IsSearchPath(const fs::FsPath& path) -> bool {
+    const auto normalized = NormalizeSearchPath(path);
+    if (!normalized) {
+        return false;
+    }
+    if (*normalized == "/switch") {
+        return true;
+    }
+
+    const auto paths = LoadSearchPaths();
+    return std::ranges::any_of(paths, [&normalized](const auto& entry){ return entry == *normalized; });
+}
+
+auto AddSearchPath(const fs::FsPath& path) -> bool {
+    const auto normalized = NormalizeSearchPath(path);
+    if (!normalized || *normalized == "/" || *normalized == "/switch") {
+        return false;
+    }
+
+    auto paths = LoadSearchPaths();
+    if (std::ranges::any_of(paths, [&normalized](const auto& entry){ return entry == *normalized; })) {
+        return false;
+    }
+
+    paths.emplace_back(*normalized);
+    if (!SaveSearchPaths(paths)) {
+        return false;
+    }
+    SignalChange();
+    return true;
+}
+
+auto RemoveSearchPath(const fs::FsPath& path) -> bool {
+    const auto normalized = NormalizeSearchPath(path);
+    if (!normalized) {
+        return false;
+    }
+
+    auto paths = LoadSearchPaths();
+    const auto removed = std::erase_if(paths, [&normalized](const auto& entry){ return entry == *normalized; });
+    if (!removed || !SaveSearchPaths(paths)) {
+        return false;
+    }
+    SignalChange();
+    return true;
+}
+
+auto GetNroEntries() -> std::span<const NroEntry> {
+    if (!g_menu) {
+        return {};
+    }
+
+    return g_menu->GetHomebrewList();
+}
+
+Menu::Menu(u32 flags) : grid::Menu{"Homebrew"_i18n, flags} {
+    g_menu = this;
+
     this->SetActions(
-        std::make_pair(Button::RIGHT, Action{[this](){
-            if (m_index < (m_entries.size() - 1) && (m_index + 1) % 3 != 0) {
-                SetIndex(m_index + 1);
-                App::PlaySoundEffect(SoundEffect_Scroll);
-                log_write("moved right\n");
-            }
-        }}),
-        std::make_pair(Button::LEFT, Action{[this](){
-            if (m_index != 0 && (m_index % 3) != 0) {
-                SetIndex(m_index - 1);
-                App::PlaySoundEffect(SoundEffect_Scroll);
-                log_write("moved left\n");
-            }
-        }}),
-        std::make_pair(Button::DOWN, Action{[this](){
-            if (m_list->ScrollDown(m_index, 3, m_entries.size())) {
-                SetIndex(m_index);
-            }
-        }}),
-        std::make_pair(Button::UP, Action{[this](){
-            if (m_list->ScrollUp(m_index, 3, m_entries.size())) {
-                SetIndex(m_index);
-            }
-        }}),
-        std::make_pair(Button::R2, Action{[this](){
-            if (m_list->ScrollDown(m_index, 9, m_entries.size())) {
-                SetIndex(m_index);
-            }
-        }}),
-        std::make_pair(Button::L2, Action{[this](){
-            if (m_list->ScrollUp(m_index, 9, m_entries.size())) {
-                SetIndex(m_index);
-            }
-        }}),
         std::make_pair(Button::A, Action{"Launch"_i18n, [this](){
-            nro_launch(m_entries[m_index].path);
+            const auto rc = App::CanSetCpuCores()
+                ? nro_launch(GetEntry().path, {}, GetEntry().hbini.core_mode)
+                : nro_launch(GetEntry().path);
+            App::PushErrorBox(rc, "Failed to launch homebrew"_i18n);
         }}),
         std::make_pair(Button::X, Action{"Options"_i18n, [this](){
-            auto options = std::make_shared<Sidebar>("Homebrew Options"_i18n, Sidebar::Side::RIGHT);
-            ON_SCOPE_EXIT(App::Push(options));
-
-            if (m_entries.size()) {
-                options->Add(std::make_shared<SidebarEntryCallback>("Sort By"_i18n, [this](){
-                    auto options = std::make_shared<Sidebar>("Sort Options"_i18n, Sidebar::Side::RIGHT);
-                    ON_SCOPE_EXIT(App::Push(options));
-
-                    SidebarEntryArray::Items sort_items;
-                    sort_items.push_back("Updated"_i18n);
-                    sort_items.push_back("Alphabetical"_i18n);
-                    sort_items.push_back("Size"_i18n);
-                    sort_items.push_back("Updated (Star)"_i18n);
-                    sort_items.push_back("Alphabetical (Star)"_i18n);
-                    sort_items.push_back("Size (Star)"_i18n);
-
-                    SidebarEntryArray::Items order_items;
-                    order_items.push_back("Descending"_i18n);
-                    order_items.push_back("Ascending"_i18n);
-
-                    options->Add(std::make_shared<SidebarEntryArray>("Sort"_i18n, sort_items, [this, sort_items](s64& index_out){
-                        m_sort.Set(index_out);
-                        SortAndFindLastFile();
-                    }, m_sort.Get()));
-
-                    options->Add(std::make_shared<SidebarEntryArray>("Order"_i18n, order_items, [this, order_items](s64& index_out){
-                        m_order.Set(index_out);
-                        SortAndFindLastFile();
-                    }, m_order.Get()));
-
-                    options->Add(std::make_shared<SidebarEntryBool>("Hide Sphaira"_i18n, m_hide_sphaira.Get(), [this](bool& enable){
-                        m_hide_sphaira.Set(enable);
-                    }, "Enabled"_i18n, "Disabled"_i18n));
-                }));
-
-                #if 0
-                options->Add(std::make_shared<SidebarEntryCallback>("Info"_i18n, [this](){
-
-                }));
-                #endif
-
-                options->Add(std::make_shared<SidebarEntryCallback>("Delete"_i18n, [this](){
-                    const auto buf = "Are you sure you want to delete "_i18n + m_entries[m_index].path.toString() + "?";
-                    App::Push(std::make_shared<OptionBox>(
-                        buf,
-                        "Back"_i18n, "Delete"_i18n, 1, [this](auto op_index){
-                            if (op_index && *op_index) {
-                                if (R_SUCCEEDED(fs::FsNativeSd().DeleteFile(m_entries[m_index].path))) {
-                                    m_entries.erase(m_entries.begin() + m_index);
-                                    SetIndex(m_index ? m_index - 1 : 0);
-                                }
-                            }
-                        }
-                    ));
-                }, true));
-
-                if (App::GetInstallEnable()) {
-                    options->Add(std::make_shared<SidebarEntryCallback>("Install Forwarder"_i18n, [this](){
-                        if (App::GetInstallPrompt()) {
-                            App::Push(std::make_shared<OptionBox>(
-                                "WARNING: Installing forwarders will lead to a ban!"_i18n,
-                                "Back"_i18n, "Install"_i18n, 0, [this](auto op_index){
-                                    if (op_index && *op_index) {
-                                        InstallHomebrew();
-                                    }
-                                }
-                            ));
-                        } else {
-                            InstallHomebrew();
-                        }
-                    }, true));
-                }
-            }
+            DisplayOptions();
         }})
     );
 
-    const Vec4 v{75, 110, 370, 155};
-    const Vec2 pad{10, 10};
-    m_list = std::make_unique<List>(3, 9, m_pos, v, pad);
+    // Add Back button only when entered via Menus (Not center, righit, left tab).
+    if (!(flags & MenuFlag_Tab)) {
+        this->SetAction(Button::B, Action{"Back"_i18n, [this](){
+            this->SetPop();
+        }});
+    }
+
+    OnLayoutChange();
 }
 
 Menu::~Menu() {
-    auto vg = App::GetVg();
-
-    for (auto&p : m_entries) {
-        nvgDeleteImage(vg, p.image);
-    }
+    g_menu = {};
+    FreeEntries();
 }
 
 void Menu::Update(Controller* controller, TouchInfo* touch) {
+    if (g_change_signalled.exchange(false)) {
+        m_dirty = true;
+    }
+
+    if (m_dirty) {
+        SortAndFindLastFile(true);
+    }
+
     MenuBase::Update(controller, touch);
-    m_list->OnUpdate(controller, touch, m_entries.size(), [this](auto i) {
-        if (m_index == i) {
+    m_list->OnUpdate(controller, touch, m_index, m_entries_current.size(), [this](bool touch, auto i) {
+        if (touch && m_index == i) {
             FireAction(Button::A);
         } else {
-            App::PlaySoundEffect(SoundEffect_Focus);
+            App::PlaySoundEffect(SoundEffect::Focus);
             SetIndex(i);
         }
     });
@@ -174,53 +242,52 @@ void Menu::Draw(NVGcontext* vg, Theme* theme) {
     const int image_load_max = 2;
     int image_load_count = 0;
 
-    m_list->Draw(vg, theme, m_entries.size(), [this, &image_load_count](auto* vg, auto* theme, auto v, auto pos) {
-        const auto& [x, y, w, h] = v;
-        auto& e = m_entries[pos];
+    m_list->Draw(vg, theme, m_entries_current.size(), [this, &image_load_count](auto* vg, auto* theme, auto v, auto pos) {
+        const auto index = m_entries_current[pos];
+        auto& e = m_entries[index];
 
         // lazy load image
         if (image_load_count < image_load_max) {
             if (!e.image && e.icon_size && e.icon_offset) {
-                // NOTE: it seems that images can be any size. SuperTux uses a 1024x1024
-                // ~300Kb image, which takes a few frames to completely load.
-                // really, switch-tools should handle this by resizing the image before
-                // adding it to the nro, as well as validate its a valid jpeg.
+                image_load_count++;
                 const auto icon = nro_get_icon(e.path, e.icon_size, e.icon_offset);
+                TimeStamp ts;
                 if (!icon.empty()) {
-                    e.image = nvgCreateImageMem(vg, 0, icon.data(), icon.size());
-                    image_load_count++;
+                    const auto image = ImageLoadIcon(icon);
+                    if (!image.data.empty()) {
+                        e.image = nvgCreateImageRGBA(vg, image.w, image.h, 0, image.data.data());
+                        if (e.image > 0) {
+                            log_write("\t[image load] time taken: %.2fs %zums\n", ts.GetSecondsD(), ts.GetMs());
+                        }
+                    }
+                }
+
+                if (e.image <= 0) {
+                    e.icon_offset = e.icon_size = 0;
                 }
             }
         }
 
-        auto text_id = ThemeEntryID_TEXT;
-        if (pos == m_index) {
-            text_id = ThemeEntryID_TEXT_SELECTED;
-            gfx::drawRectOutline(vg, theme, 4.f, v);
+
+        bool has_star = false;
+        if (IsStarEnabled()) {
+            if (!e.has_star.has_value()) {
+                e.has_star = fs::FsNativeSd().FileExists(GenerateStarPath(e.path));
+            }
+            has_star = e.has_star.value();
+        }
+
+        std::string name;
+        if (has_star) {
+            name = std::string("\u2605 ") + e.GetName();
         } else {
-            DrawElement(v, ThemeEntryID_GRID);
+            name = e.GetName();
         }
 
-        const float image_size = 115;
-        gfx::drawImageRounded(vg, x + 20, y + 20, image_size, image_size, e.image ? e.image : App::GetDefaultImage());
-
-        nvgSave(vg);
-        nvgIntersectScissor(vg, x, y, w - 30.f, h); // clip
-        {
-            bool has_star = false;
-            if (IsStarEnabled()) {
-                if (!e.has_star.has_value()) {
-                    e.has_star = fs::FsNativeSd().FileExists(GenerateStarPath(e.path));
-                }
-                has_star = e.has_star.value();
-            }
-
-            const float font_size = 18;
-            gfx::drawTextArgs(vg, x + 148, y + 45, font_size, NVG_ALIGN_LEFT, theme->GetColour(text_id), "%s%s", has_star ? "\u2605 " : "", e.GetName());
-            gfx::drawTextArgs(vg, x + 148, y + 80, font_size, NVG_ALIGN_LEFT, theme->GetColour(text_id), e.GetAuthor());
-            gfx::drawTextArgs(vg, x + 148, y + 115, font_size, NVG_ALIGN_LEFT, theme->GetColour(text_id), e.GetDisplayVersion());
-        }
-        nvgRestore(vg);
+        const auto selected = pos == m_index;
+        const auto image = e.image > 0 || (e.icon_size && e.icon_offset)
+            ? e.image : App::GetDefaultImage();
+        DrawEntry(vg, theme, m_layout.Get(), v, selected, image, name.c_str(), e.GetAuthor(), e.GetDisplayVersion());
     });
 }
 
@@ -232,23 +299,32 @@ void Menu::OnFocusGained() {
 }
 
 void Menu::SetIndex(s64 index) {
+    if (m_entries_current.empty()) {
+        m_index = 0;
+        m_list->SetYoff(0);
+        RemoveAction(Button::R3);
+        SetTitleSubHeading("");
+        SetSubHeading("0 / 0");
+        return;
+    }
+
     m_index = index;
     if (!m_index) {
         m_list->SetYoff(0);
     }
 
     if (IsStarEnabled()) {
-        const auto star_path = GenerateStarPath(m_entries[m_index].path);
+        const auto star_path = GenerateStarPath(GetEntry().path);
         if (fs::FsNativeSd().FileExists(star_path)) {
             SetAction(Button::R3, Action{"Unstar"_i18n, [this](){
-                fs::FsNativeSd().DeleteFile(GenerateStarPath(m_entries[m_index].path));
-                App::Notify("Unstarred "_i18n + m_entries[m_index].GetName());
+                fs::FsNativeSd().DeleteFile(GenerateStarPath(GetEntry().path));
+                App::Notify(i18n::Reorder("Unstarred ", GetEntry().GetName()));
                 SortAndFindLastFile();
             }});
         } else {
             SetAction(Button::R3, Action{"Star"_i18n, [this](){
-                fs::FsNativeSd().CreateFile(GenerateStarPath(m_entries[m_index].path));
-                App::Notify("Starred "_i18n + m_entries[m_index].GetName());
+                fs::FsNativeSd().CreateFile(GenerateStarPath(GetEntry().path));
+                App::Notify(i18n::Reorder("Starred ", GetEntry().GetName()));
                 SortAndFindLastFile();
             }});
         }
@@ -261,19 +337,61 @@ void Menu::SetIndex(s64 index) {
     // todo: fix GetFileTimeStampRaw being different to timeGetCurrentTime
     // log_write("name: %s hbini.ts: %lu file.ts: %lu smaller: %s\n", e.GetName(), e.hbini.timestamp, e.timestamp.modified, e.hbini.timestamp < e.timestamp.modified ? "true" : "false");
 
-    SetTitleSubHeading(m_entries[m_index].path);
-    this->SetSubHeading(std::to_string(m_index + 1) + " / " + std::to_string(m_entries.size()));
+    SetTitleSubHeading(GetEntry().path);
+    this->SetSubHeading(std::to_string(m_index + 1) + " / " + std::to_string(m_entries_current.size()));
 }
 
 void Menu::InstallHomebrew() {
-    const auto& nro = m_entries[m_index];
-    InstallHomebrew(nro.path, nro.nacp, nro_get_icon(nro.path, nro.icon_size, nro.icon_offset));
+    const auto& nro = GetEntry();
+    const auto path = nro.path;
+    auto icon = nro_get_icon(nro.path, nro.icon_size, nro.icon_offset);
+    ShowForwarderForm(path, std::move(icon));
+}
+
+void Menu::CustomizeHomebrew() {
+    const auto path = GetEntry().path;
+    auto icon = nro_get_icon(path, GetEntry().icon_size, GetEntry().icon_offset);
+    if (icon.empty()) {
+        App::Notify("This homebrew does not contain a customizable icon"_i18n);
+        return;
+    }
+
+    forwarder::Config editor{};
+    editor.values.title = GetEntry().GetName();
+    editor.values.icon = std::move(icon);
+    editor.icon_source = "NRO Icon"_i18n;
+    editor.steam_query = GetEntry().GetName();
+    editor.screen_title = "Customize Homebrew"_i18n;
+    editor.title_label = "Homebrew Name"_i18n;
+    editor.submit_label = "Save Changes"_i18n;
+    editor.show_forwarder_options = false;
+    editor.on_create = [path](const forwarder::Values& values) {
+        if (R_FAILED(nro_update_info(path, values.title, values.icon))) {
+            App::Notify("Failed to save NRO information"_i18n);
+            return false;
+        }
+
+        SignalChange();
+        App::Notify("Homebrew name and icon saved successfully."_i18n);
+        return true;
+    };
+    forwarder::Show(std::move(editor));
 }
 
 void Menu::ScanHomebrew() {
-    TimeStamp ts;
-    nro_scan("/switch", m_entries, m_hide_sphaira.Get());
-    log_write("nros found: %zu time_taken: %.2f\n", m_entries.size(), ts.GetSecondsD());
+    g_change_signalled = false;
+    FreeEntries();
+
+    {
+        SCOPED_TIMESTAMP("nro scan");
+        nro_scan("/switch", m_entries);
+
+        for (const auto& path : LoadSearchPaths()) {
+            std::vector<NroEntry> scanned;
+            nro_scan_depth(path, scanned, 2);
+            AppendUniqueEntries(m_entries, scanned);
+        }
+    }
 
     struct IniUser {
         std::vector<NroEntry>& entires;
@@ -298,9 +416,11 @@ void Menu::ScanHomebrew() {
 
         if (user->ini) {
             if (!strcmp(Key, "timestamp")) {
-                user->ini->timestamp = atoi(Value);
-            } else if (!strcmp(Key, "launch_count")) {
-                user->ini->launch_count = atoi(Value);
+                user->ini->timestamp = ini_parse_getl(Value, 0);
+            } else if (!strcmp(Key, "hidden")) {
+                user->ini->hidden = ini_parse_getbool(Value, false);
+            } else if (!strcmp(Key, "cpu_cores")) {
+                user->ini->core_mode = ini_parse_getl(Value, 3) == 4 ? CpuCoreMode::Four : CpuCoreMode::Three;
             }
         }
 
@@ -308,8 +428,24 @@ void Menu::ScanHomebrew() {
         return 1;
     }, &ini_user, App::PLAYLOG_PATH);
 
+    // pre-allocate the max size.
+    for (auto& index : m_entries_index) {
+        index.reserve(m_entries.size());
+    }
+
+    for (u32 i = 0; i < m_entries.size(); i++) {
+        auto& e = m_entries[i];
+
+        m_entries_index[Filter_All].emplace_back(i);
+
+        if (!e.hbini.hidden) {
+            m_entries_index[Filter_HideHidden].emplace_back(i);
+        }
+    }
+
     this->Sort();
     SetIndex(0);
+    m_dirty = false;
 }
 
 void Menu::Sort() {
@@ -325,7 +461,10 @@ void Menu::Sort() {
     const auto sort = m_sort.Get();
     const auto order = m_order.Get();
 
-    const auto sorter = [this, sort, order](const NroEntry& lhs, const NroEntry& rhs) -> bool {
+    const auto sorter = [this, sort, order](u32 _lhs, u32 _rhs) -> bool {
+        const auto& lhs = m_entries[_lhs];
+        const auto& rhs = m_entries[_rhs];
+
         const auto name_cmp = [order](const NroEntry& lhs, const NroEntry& rhs) -> bool {
             auto r = strcasecmp(lhs.GetName(), rhs.GetName());
             if (!r) {
@@ -401,26 +540,46 @@ void Menu::Sort() {
         std::unreachable();
     };
 
-    std::sort(m_entries.begin(), m_entries.end(), sorter);
+    if (m_show_hidden.Get()) {
+        m_entries_current = m_entries_index[Filter_All];
+    } else {
+        m_entries_current = m_entries_index[Filter_HideHidden];
+    }
+
+    std::ranges::sort(m_entries_current, sorter);
 }
 
-void Menu::SortAndFindLastFile() {
-    const auto path = m_entries[m_index].path;
-    Sort();
+void Menu::SortAndFindLastFile(bool scan) {
+    fs::FsPath path;
+    if (!m_entries_current.empty()) {
+        path = GetEntry().path;
+    }
+
+    if (scan) {
+        ScanHomebrew();
+    } else {
+        Sort();
+    }
     SetIndex(0);
 
+    if (path.empty()) {
+        return;
+    }
+
     s64 index = -1;
-    for (u64 i = 0; i < m_entries.size(); i++) {
-        if (path == m_entries[i].path) {
+    for (u64 i = 0; i < m_entries_current.size(); i++) {
+        if (path == GetEntry(i).path) {
             index = i;
             break;
         }
     }
 
     if (index >= 0) {
+        const auto row = m_list->GetRow();
+        const auto page = m_list->GetPage();
         // guesstimate where the position is
-        if (index >= 9) {
-            m_list->SetYoff((((index - 9) + 3) / 3) * m_list->GetMaxY());
+        if (index >= page) {
+            m_list->SetYoff((((index - page) + row) / row) * m_list->GetMaxY());
         } else {
             m_list->SetYoff(0);
         }
@@ -428,19 +587,226 @@ void Menu::SortAndFindLastFile() {
     }
 }
 
-Result Menu::InstallHomebrew(const fs::FsPath& path, const NacpStruct& nacp, const std::vector<u8>& icon) {
+void Menu::FreeEntries() {
+    auto vg = App::GetVg();
+
+    for (auto&p : m_entries) {
+        FreeEntry(vg, p);
+    }
+
+    m_entries.clear();
+    m_entries_current = {};
+    for (auto& e : m_entries_index) {
+        e.clear();
+    }
+}
+
+void Menu::OnLayoutChange() {
+    m_index = 0;
+    grid::Menu::OnLayoutChange(m_list, m_layout.Get());
+}
+
+Result Menu::InstallHomebrew(const fs::FsPath& path, const std::vector<u8>& icon, ForwarderAddressSpace address_space) {
     OwoConfig config{};
     config.nro_path = path.toString();
-    config.nacp = nacp;
+    R_TRY(nro_get_nacp(path, config.nacp));
     config.icon = icon;
+    config.address_space = address_space;
     return App::Install(config);
 }
 
-Result Menu::InstallHomebrewFromPath(const fs::FsPath& path) {
-    NacpStruct nacp;
-    R_TRY(nro_get_nacp(path, nacp))
-    const auto icon = nro_get_icon(path);
-    return InstallHomebrew(path, nacp, icon);
+Result Menu::InstallHomebrewFromPath(const fs::FsPath& path, ForwarderAddressSpace address_space) {
+    return InstallHomebrew(path, nro_get_icon(path), address_space);
+}
+
+void Menu::ShowForwarderForm(const fs::FsPath& path, std::vector<u8> icon) {
+    NroEntry nro{};
+    NacpStruct nacp{};
+    if (R_FAILED(nro_parse(path, nro)) || R_FAILED(nro_get_nacp(path, nacp))) {
+        App::Notify("Failed to parse nro"_i18n);
+        return;
+    }
+
+    if (icon.empty()) {
+        icon = nro_get_icon(path, nro.icon_size, nro.icon_offset);
+    }
+
+    forwarder::Config editor{};
+    editor.values.title = nro.GetName();
+    editor.values.author = nro.GetAuthor();
+    editor.values.version = nacp.display_version;
+    editor.values.icon = std::move(icon);
+    editor.icon_source = "NRO Icon"_i18n;
+    editor.on_create = [path, nacp](const forwarder::Values& values) mutable {
+        OwoConfig config{};
+        config.nro_path = path.toString();
+        config.name = values.title;
+        config.author = values.author;
+        config.nacp = nacp;
+        config.icon = values.icon;
+        config.profile_selection = values.profile_selection;
+        config.address_space = values.address_space;
+        config.core_mode = values.core_mode;
+        config.screenshot = values.screenshot;
+        config.video_capture = values.video_capture;
+        config.svc_debug_mode = values.svc_debug_mode;
+
+        if (R_FAILED(App::Install(config))) {
+            App::Notify("Failed to install forwarder"_i18n);
+            return false;
+        }
+        return true;
+    };
+    forwarder::Show(std::move(editor));
+}
+
+void Menu::DisplayOptions() {
+    auto options = std::make_unique<Sidebar>("Homebrew Options"_i18n, Sidebar::Side::RIGHT);
+    ON_SCOPE_EXIT(App::Push(std::move(options)));
+
+    options->Add<SidebarEntryCallback>("Sort By"_i18n, [this](){
+        auto options = std::make_unique<Sidebar>("Sort Options"_i18n, Sidebar::Side::RIGHT);
+        ON_SCOPE_EXIT(App::Push(std::move(options)));
+
+        SidebarEntryArray::Items sort_items;
+        sort_items.push_back("Updated"_i18n);
+        sort_items.push_back("Alphabetical"_i18n);
+        sort_items.push_back("Size"_i18n);
+        sort_items.push_back("Updated (Star)"_i18n);
+        sort_items.push_back("Alphabetical (Star)"_i18n);
+        sort_items.push_back("Size (Star)"_i18n);
+
+        SidebarEntryArray::Items order_items;
+        order_items.push_back("Descending"_i18n);
+        order_items.push_back("Ascending"_i18n);
+
+        SidebarEntryArray::Items layout_items;
+        layout_items.push_back("List"_i18n);
+        layout_items.push_back("Icon"_i18n);
+        layout_items.push_back("Grid"_i18n);
+
+        options->Add<SidebarEntryArray>("Sort"_i18n, sort_items, [this, sort_items](s64& index_out){
+            m_sort.Set(index_out);
+            SortAndFindLastFile();
+        }, m_sort.Get());
+
+        options->Add<SidebarEntryArray>("Order"_i18n, order_items, [this, order_items](s64& index_out){
+            m_order.Set(index_out);
+            SortAndFindLastFile();
+        }, m_order.Get(), "Display entries in Ascending or Descending order."_i18n);
+
+        options->Add<SidebarEntryArray>("Layout"_i18n, layout_items, [this](s64& index_out){
+            m_layout.Set(index_out);
+            OnLayoutChange();
+        }, m_layout.Get(), "Change the layout to List, Icon and Grid."_i18n);
+
+        options->Add<SidebarEntryBool>("Show hidden"_i18n, m_show_hidden.Get(), [this](bool& enable){
+            m_show_hidden.Set(enable);
+            SortAndFindLastFile();
+        }, "Shows all hidden homebrew."_i18n);
+    });
+
+    // for testing stuff.
+    #if 0
+    options->Add<SidebarEntrySlider>("Test"_i18n, 1, 0, 2, 10, [](auto& v_out){
+
+    });
+    #endif
+
+    if (!m_entries_current.empty()) {
+        #if 0
+        options->Add<SidebarEntryCallback>("Info"_i18n, [this](){
+
+        });
+        #endif
+
+        auto customize_entry = options->Add<SidebarEntryCallback>("Customize Homebrew"_i18n, [this](){
+            CustomizeHomebrew();
+        }, true, "Change the name and icon embedded in the selected NRO."_i18n);
+        customize_entry->Depends([this](){ return GetEntry().is_nacp_valid; }, "This NRO does not contain editable application information."_i18n);
+
+        if (App::CanSetCpuCores()) {
+            SidebarEntryArray::Items core_items;
+            core_items.push_back("3 (Default)"_i18n);
+            core_items.push_back("4 (Advanced)"_i18n);
+            options->Add<SidebarEntryArray>("CPU Cores"_i18n, core_items, [this](s64& index_out){
+                if (index_out == 1) {
+                    index_out = GetEntry().hbini.core_mode == CpuCoreMode::Four ? 1 : 0;
+                    App::Push<OptionBox>(
+                        "4 CPU Cores\n\nCore 3 is shared with system services. Only enable this for homebrew that manages thread affinity correctly; unrestricted use can cause system lag or instability."_i18n,
+                        "Back"_i18n,
+                        "Enable"_i18n,
+                        0,
+                        [this](auto index) {
+                            if (index && *index == 1) {
+                                GetEntry().hbini.core_mode = CpuCoreMode::Four;
+                                ini_putl(GetEntry().path, "cpu_cores", 4, App::PLAYLOG_PATH);
+                                App::PopToMenu();
+                            }
+                        }
+                    );
+                } else {
+                    GetEntry().hbini.core_mode = CpuCoreMode::Three;
+                    ini_putl(GetEntry().path, "cpu_cores", 3, App::PLAYLOG_PATH);
+                }
+            }, GetEntry().hbini.core_mode == CpuCoreMode::Four ? 1 : 0,
+                "Three cores reserves core 3 for system services. Four cores should only be used by homebrew that manages thread affinity correctly."_i18n);
+        }
+
+        options->Add<SidebarEntryBool>("Hide"_i18n, GetEntry().hbini.hidden, [this](bool& v_out){
+            ini_putl(GetEntry().path, "hidden", v_out, App::PLAYLOG_PATH);
+            ScanHomebrew();
+            App::PopToMenu();
+        },  "Hides the selected homebrew.\n\n"
+            "To unhide homebrew, enable \"Show hidden\" in the sort options."_i18n);
+
+        options->Add<SidebarEntryCallback>("Mount NRO Fs"_i18n, [this](){
+            const auto rc = MountNroFs();
+            App::PushErrorBox(rc, "Failed to mount NRO FileSystem"_i18n);
+        },  "Mounts the NRO FileSystem (icon, nacp and RomFS)."_i18n);
+
+        options->Add<SidebarEntryCallback>("Delete"_i18n, [this](){
+            const auto buf = i18n::Reorder("Are you sure you want to delete ", GetEntry().path.toString()) + "?";
+            App::Push<OptionBox>(
+                buf,
+                "Back"_i18n, "Delete"_i18n, 1, [this](auto op_index){
+                    if (op_index && *op_index) {
+                        if (R_SUCCEEDED(fs::FsNativeSd().DeleteFile(GetEntry().path))) {
+                            // todo: remove from list using real index here.
+                            FreeEntry(App::GetVg(), GetEntry());
+                            ScanHomebrew();
+                            // m_entries.erase(m_entries.begin() + m_index);
+                            // SetIndex(m_index ? m_index - 1 : 0);
+                            App::PopToMenu();
+                        }
+                    }
+                }, GetEntry().image
+            );
+        },  i18n::get("hb_remove_info",
+                "Perminately delete the selected homebrew.\n\n"
+                "Files and folders created by the homebrew will still remain. "
+                "Use the FileBrowser to delete them."));
+
+        auto forwarder_entry = options->Add<SidebarEntryCallback>("Install Forwarder"_i18n, [this](){
+            InstallHomebrew();
+        }, true);
+
+        forwarder_entry->Depends(App::GetInstallEnable, i18n::get(App::INSTALL_DEPENDS_STR), App::ShowEnableInstallPrompt);
+    }
+}
+
+Result Menu::MountNroFs() {
+    const auto& e = GetEntry();
+
+    fs::FsPath root;
+    R_TRY(devoptab::MountNro(App::GetApp()->m_fs.get(), e.path, root));
+
+    auto fs = std::make_shared<filebrowser::FsStdioWrapper>(root, [root](){
+        devoptab::UmountNeworkDevice(root);
+    });
+
+    filebrowser::MountFsHelper(fs, root);
+    R_SUCCEED();
 }
 
 } // namespace sphaira::ui::menu::homebrew

@@ -1,27 +1,42 @@
 #include "ui/menus/filebrowser.hpp"
 #include "ui/menus/homebrew.hpp"
+#include "ui/menus/file_viewer.hpp"
+#include "ui/menus/image_viewer.hpp"
+
 #include "ui/sidebar.hpp"
 #include "ui/option_box.hpp"
 #include "ui/popup_list.hpp"
 #include "ui/progress_box.hpp"
 #include "ui/error_box.hpp"
-#include "ui/menus/file_viewer.hpp"
+#include "ui/music_player.hpp"
+#include "ui/forwarder_editor.hpp"
+
+#include "utils/utils.hpp"
+#include "utils/devoptab.hpp"
 
 #include "log.hpp"
 #include "app.hpp"
 #include "ui/nvg_util.hpp"
 #include "fs.hpp"
 #include "nro.hpp"
+#include "nacp_compat.hpp"
 #include "defines.hpp"
 #include "image.hpp"
 #include "download.hpp"
 #include "owo.hpp"
 #include "swkbd.hpp"
 #include "i18n.hpp"
+#include "hasher.hpp"
+#include "location.hpp"
+#include "threaded_file_transfer.hpp"
+#include "minizip_helper.hpp"
+#include "title_info.hpp"
+
 #include "yati/yati.hpp"
 #include "yati/source/file.hpp"
 
 #include <minIni.h>
+#include <minizip/zip.h>
 #include <minizip/unzip.h>
 #include <dirent.h>
 #include <cstring>
@@ -32,32 +47,69 @@
 #include <span>
 #include <utility>
 #include <ranges>
-// #include <stack>
-#include <expected>
+#include <charconv>
+
+#ifdef ENABLE_LIBUSBDVD
+#include <usbdvd.h>
+#endif // ENABLE_LIBUSBDVD
 
 namespace sphaira::ui::menu::filebrowser {
 namespace {
 
-struct ExtDbEntry {
-    std::string_view db_name;
-    std::span<const std::string_view> ext;
+using RomDatabaseIndexs = std::vector<size_t>;
+
+std::atomic_bool g_change_signalled{};
+
+constexpr FsEntry FS_ENTRY_DEFAULT{
+    "microSD card", "/", FsType::Sd, FsEntryFlag_Assoc | FsEntryFlag_IsSd,
+};
+
+constexpr FsEntry FS_ENTRIES[]{
+    FS_ENTRY_DEFAULT,
+    { "Album", "/", FsType::ImageSd},
 };
 
 constexpr std::string_view AUDIO_EXTENSIONS[] = {
-    "mp3", "ogg", "flac", "wav", "aac" "ac3", "aif", "asf", "bfwav",
-    "bfsar", "bfstm",
+    "mp3", "ogg", "flac", "wav", "aac", "ac3", "aif", "asf", "bfwav",
+    "bfsar", "bfstm", "bwav",
 };
 constexpr std::string_view VIDEO_EXTENSIONS[] = {
-    "mp4", "mkv", "m3u", "m3u8", "hls", "vob", "avi", "dv", "flv", "m2ts",
+    "mp4", "mkv", "m3u", "m3u8", "hls", "vob", "avi", "dv", "flv", "m2ts", "webm",
     "m2v", "m4a", "mov", "mpeg", "mpg", "mts", "swf", "ts", "vob", "wma", "wmv",
 };
 constexpr std::string_view IMAGE_EXTENSIONS[] = {
     "png", "jpg", "jpeg", "bmp", "gif",
 };
 constexpr std::string_view INSTALL_EXTENSIONS[] = {
-    "nsp", "xci", "nsz", "xcz",
+    "nsp", "xci", "nsz", "xcz", "msp",
 };
+constexpr std::string_view NSP_EXTENSIONS[] = {
+    "nsp", "nsz",
+};
+constexpr std::string_view XCI_EXTENSIONS[] = {
+    "xci", "xcz",
+};
+constexpr std::string_view NCA_EXTENSIONS[] = {
+    "nca", "ncz",
+};
+// these are files that are already compressed or encrypted and should
+// be stored raw in a zip file.
+constexpr std::string_view COMPRESSED_EXTENSIONS[] = {
+    "zip", "xz", "7z", "rar", "tar", "nca", "nsp", "xci", "nsz", "xcz"
+};
+constexpr std::string_view ZIP_EXTENSIONS[] = {
+    "zip",
+};
+// supported music playback extensions.
+constexpr std::string_view MUSIC_EXTENSIONS[] = {
+    "bfstm", "bfwav", "wav", "mp3", "ogg", "flac", "adf",
+};
+// supported theme music playback extensions.
+constexpr std::span THEME_MUSIC_EXTENSIONS = MUSIC_EXTENSIONS;
 
+constexpr std::string_view CDDVD_EXTENSIONS[] = {
+    "iso", "cue",
+};
 
 struct RomDatabaseEntry {
     // uses the naming scheme from retropie.
@@ -69,12 +121,12 @@ struct RomDatabaseEntry {
 
     // compares against all of the above strings.
     auto IsDatabase(std::string_view name) const {
-        if (name == folder || name == database) {
+        if (IsSamePath(name, folder) || IsSamePath(name, database)) {
             return true;
         }
 
         for (const auto& str : alias) {
-            if (!str.empty() && name == str) {
+            if (!str.empty() && IsSamePath(name, str)) {
                 return true;
             }
         }
@@ -92,10 +144,11 @@ constexpr RomDatabaseEntry PATHS[]{
     { "atarilynx", "Atari - Lynx"},
     { "atarijaguar", "Atari - Jaguar"},
     { "atarijaguarcd", ""},
+    { "supergrafx", "NEC - PC Engine SuperGrafx", { "pcengine" } },
     { "n3ds", "Nintendo - Nintendo 3DS"},
     { "n64", "Nintendo - Nintendo 64"},
     { "nds", "Nintendo - Nintendo DS"},
-    { "fds", "Nintendo - Famicom Disk System"},
+    { "fds", "Nintendo - Family Computer Disk System", { "Nintendo - Famicom Disk System" } },
     { "nes", "Nintendo - Nintendo Entertainment System"},
     { "pokemini", "Nintendo - Pokemon Mini"},
     { "gb", "Nintendo - Game Boy"},
@@ -122,31 +175,39 @@ constexpr RomDatabaseEntry PATHS[]{
     { "mame", "MAME 2000", { "MAME", "mame-libretro", } },
     { "mame", "MAME 2003", { "MAME", "mame-libretro", } },
     { "mame", "MAME 2003-Plus", { "MAME", "mame-libretro", } },
+    { "fbneo", "FBNeo - Arcade Games" },
 
+    { "neogeo", "SNK - Neo Geo" },
     { "neogeo", "SNK - Neo Geo Pocket" },
     { "neogeo", "SNK - Neo Geo Pocket Color" },
     { "neogeo", "SNK - Neo Geo CD" },
 };
 
 constexpr fs::FsPath DAYBREAK_PATH{"/switch/daybreak.nro"};
+constexpr std::string_view ATMOSPHERE_CONTENTS_PATH{"/atmosphere/contents"};
 
-auto IsExtension(std::string_view ext, std::span<const std::string_view> list) -> bool {
-    for (auto e : list) {
-        if (e.length() == ext.length() && !strncasecmp(ext.data(), e.data(), ext.length())) {
-            return true;
-        }
+auto IsAtmosphereContentsPath(std::string_view path) -> bool {
+    while (path.size() > 1 && path.back() == '/') {
+        path.remove_suffix(1);
     }
-    return false;
+
+    return path.size() == ATMOSPHERE_CONTENTS_PATH.size() &&
+        !strncasecmp(path.data(), ATMOSPHERE_CONTENTS_PATH.data(), path.size());
 }
 
-auto IsExtension(std::string_view ext1, std::string_view ext2) -> bool {
-    return ext1.length() == ext2.length() && !strncasecmp(ext1.data(), ext2.data(), ext1.length());
+auto ParseApplicationId(std::string_view name, u64& application_id) -> bool {
+    if (name.size() != 16) {
+        return false;
+    }
+
+    const auto end = name.data() + name.size();
+    const auto result = std::from_chars(name.data(), end, application_id, 16);
+    return result.ec == std::errc{} && result.ptr == end && application_id != 0;
 }
 
 // tries to find database path using folder name
 // names are taken from retropie
 // retroarch database names can also be used
-using RomDatabaseIndexs = std::vector<size_t>;
 auto GetRomDatabaseFromPath(std::string_view path) -> RomDatabaseIndexs {
     if (path.length() <= 1) {
         return {};
@@ -186,7 +247,7 @@ auto GetRomDatabaseFromPath(std::string_view path) -> RomDatabaseIndexs {
 }
 
 //
-auto GetRomIcon(fs::FsNative* fs, ProgressBox* pbox, std::string filename, std::string extension, const RomDatabaseIndexs& db_indexs, const NroEntry& nro) {
+auto GetRomIcon(std::string filename, const RomDatabaseIndexs& db_indexs, const NroEntry& nro) {
     // if no db entries, use nro icon
     if (db_indexs.empty()) {
         log_write("using nro image\n");
@@ -204,8 +265,6 @@ auto GetRomIcon(fs::FsNative* fs, ProgressBox* pbox, std::string filename, std::
         }
     }
 
-    #define RA_BOXART_URL "https://thumbnails.libretro.com/"
-    #define GH_BOXART_URL "https://raw.githubusercontent.com/libretro-thumbnails/"
     #define RA_BOXART_NAME "/Named_Boxarts/"
     #define RA_THUMBNAIL_PATH "/retroarch/thumbnails/"
     #define RA_BOXART_EXT ".png"
@@ -219,42 +278,15 @@ auto GetRomIcon(fs::FsNative* fs, ProgressBox* pbox, std::string filename, std::
             }
         }
 
-        std::string filename_gh;
-        filename_gh.reserve(filename.size());
-        for (auto c : filename) {
-            if (c == ' ') {
-                filename_gh += "%20";
-            } else {
-                filename_gh.push_back(c);
-            }
-        }
-
         const std::string thumbnail_path = system_name + RA_BOXART_NAME + filename + RA_BOXART_EXT;
         const std::string ra_thumbnail_path = RA_THUMBNAIL_PATH + thumbnail_path;
-        const std::string ra_thumbnail_url = RA_BOXART_URL + thumbnail_path;
-        const std::string gh_thumbnail_url = GH_BOXART_URL + system_name_gh + RA_BOXART_NAME + filename_gh + RA_BOXART_EXT;
 
         log_write("starting image convert on: %s\n", ra_thumbnail_path.c_str());
+
         // try and find icon locally
-        if (!pbox->ShouldExit()) {
-            pbox->NewTransfer("Trying to load "_i18n + ra_thumbnail_path);
-            std::vector<u8> image_file;
-            if (R_SUCCEEDED(fs->read_entire_file(ra_thumbnail_path.c_str(), image_file))) {
-                return image_file;
-            }
-        }
-
-        // try and download icon
-        if (!pbox->ShouldExit()) {
-            pbox->NewTransfer("Downloading "_i18n + gh_thumbnail_url);
-            const auto result = curl::Api().ToMemory(
-                curl::Url{gh_thumbnail_url},
-                curl::OnProgress{pbox->OnDownloadProgressCallback()}
-            );
-
-            if (result.success && !result.data.empty()) {
-                return result.data;
-            }
+        std::vector<u8> image_file;
+        if (R_SUCCEEDED(fs::FsNativeSd().read_entire_file(ra_thumbnail_path, image_file))) {
+            return image_file;
         }
     }
 
@@ -263,40 +295,118 @@ auto GetRomIcon(fs::FsNative* fs, ProgressBox* pbox, std::string filename, std::
     return nro_get_icon(nro.path, nro.icon_size, nro.icon_offset);
 }
 
+void ShowForwarderEditor(const FileAssocEntry& assoc, const RomDatabaseIndexs& db_indexs, const FileEntry& entry, const fs::FsPath& arg_path) {
+    NroEntry nro{};
+    NacpStruct nacp{};
+    log_write("parsing nro\n");
+    if (R_FAILED(nro_parse(assoc.path, nro)) || R_FAILED(nro_get_nacp(assoc.path, nacp))) {
+        App::Notify("Failed to parse nro"_i18n);
+        return;
+    }
+
+    log_write("got nro data\n");
+    auto file_name = assoc.use_base_name ? entry.GetName() : entry.GetInternalName();
+
+    if (auto pos = file_name.find_last_of('.'); pos != std::string::npos) {
+        log_write("got filename\n");
+        file_name = file_name.substr(0, pos);
+        log_write("got filename2: %s\n\n", file_name.c_str());
+    }
+
+    forwarder::Config editor{};
+    editor.values.title = nro.nacp.lang.name + std::string{" | "} + file_name;
+    editor.values.author = NacpLanguageEntries(nacp)[0].author;
+    editor.values.version = nacp.display_version;
+    editor.values.icon = GetRomIcon(file_name, db_indexs, nro);
+    editor.icon_source = db_indexs.empty() ? "NRO Icon"_i18n : "ROM Artwork"_i18n;
+    editor.steam_query = file_name;
+    editor.show_author = true;
+    editor.show_version = true;
+    editor.on_create = [assoc, arg_path, nacp, has_rom_logo = !db_indexs.empty()](const forwarder::Values& values) mutable {
+        OwoConfig config{};
+        config.nro_path = assoc.path.toString();
+        config.args = nro_add_arg_file(arg_path);
+        config.nacp = nacp;
+        config.name = values.title;
+        config.author = values.author;
+        config.icon = values.icon;
+        config.profile_selection = values.profile_selection;
+        config.address_space = values.address_space;
+        config.core_mode = values.core_mode;
+        config.screenshot = values.screenshot;
+        config.video_capture = values.video_capture;
+        config.svc_debug_mode = values.svc_debug_mode;
+        std::snprintf(config.nacp.display_version, sizeof(config.nacp.display_version), "%s", values.version.c_str());
+
+        // if this is a rom, load intro logo.
+        if (has_rom_logo) {
+            fs::FsNativeSd().read_entire_file("/config/sphaira/logo/rom/NintendoLogo.png", config.logo);
+            fs::FsNativeSd().read_entire_file("/config/sphaira/logo/rom/StartupMovie.gif", config.gif);
+        }
+
+        // try and install.
+        if (R_FAILED(App::Install(config))) {
+            App::Notify("Failed to install forwarder"_i18n);
+            return false;
+        }
+        return true;
+    };
+    forwarder::Show(std::move(editor));
+}
+
 } // namespace
 
-Menu::Menu(const std::vector<NroEntry>& nro_entries) : MenuBase{"FileBrowser"_i18n}, m_nro_entries{nro_entries} {
+// case insensitive check
+auto IsSamePath(std::string_view a, std::string_view b) -> bool {
+    return a.length() == b.length() && !strncasecmp(a.data(), b.data(), a.length());
+}
+
+auto IsExtension(std::string_view ext1, std::string_view ext2) -> bool {
+    return ext1.length() == ext2.length() && !strncasecmp(ext1.data(), ext2.data(), ext1.length());
+}
+
+auto IsExtension(std::string_view ext, std::span<const std::string_view> list) -> bool {
+    for (auto e : list) {
+        if (IsExtension(e, ext)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void SignalChange() {
+    g_change_signalled = true;
+}
+
+FsView::FsView(Base* menu, const std::shared_ptr<fs::Fs>& fs, const fs::FsPath& path, const FsEntry& entry, ViewSide side) : m_menu{menu}, m_side{side} {
     this->SetActions(
-        std::make_pair(Button::R2, Action{[this](){
-            if (!m_selected_files.empty()) {
-                ResetSelection();
+        std::make_pair(Button::L2, Action{[this](){
+            if (!m_menu->m_selected.Empty()) {
+                m_menu->ResetSelection();
             }
 
-            GetEntry().selected ^= 1;
-            if (GetEntry().selected) {
-                m_selected_count++;
+            // if both set, select all.
+            if (App::GetApp()->m_controller.GotHeld(Button::R2)) {
+                const auto set = m_selected_count != m_entries_current.size();
+
+                for (u32 i = 0; i < m_entries_current.size(); i++) {
+                    auto& e = GetEntry(i);
+                    if (e.selected != set) {
+                        e.selected = set;
+                        if (set) {
+                            m_selected_count++;
+                        } else {
+                            m_selected_count--;
+                        }
+                    }
+                }
             } else {
-                m_selected_count--;
-            }
-        }}),
-        std::make_pair(Button::DOWN, Action{[this](){
-            if (m_list->ScrollDown(m_index, 1, m_entries_current.size())) {
-                SetIndex(m_index);
-            }
-        }}),
-        std::make_pair(Button::UP, Action{[this](){
-            if (m_list->ScrollUp(m_index, 1, m_entries_current.size())) {
-                SetIndex(m_index);
-            }
-        }}),
-        std::make_pair(Button::DPAD_RIGHT, Action{[this](){
-            if (m_list->ScrollDown(m_index, 8, m_entries_current.size())) {
-                SetIndex(m_index);
-            }
-        }}),
-        std::make_pair(Button::DPAD_LEFT, Action{[this](){
-            if (m_list->ScrollUp(m_index, 8, m_entries_current.size())) {
-                SetIndex(m_index);
+                GetEntry().selected ^= 1;
+                if (GetEntry().selected) {
+                    m_selected_count++;
+                } else {
+                    m_selected_count--;
+                }
             }
         }}),
         std::make_pair(Button::A, Action{"Open"_i18n, [this](){
@@ -304,373 +414,128 @@ Menu::Menu(const std::vector<NroEntry>& nro_entries) : MenuBase{"FileBrowser"_i1
                 return;
             }
 
-            if (m_fs_type == FsType::Sd && m_is_update_folder && m_daybreak_path.has_value()) {
-                App::Push(std::make_shared<OptionBox>("Open with DayBreak?"_i18n, "No"_i18n, "Yes"_i18n, 1, [this](auto op_index){
-                    if (op_index && *op_index) {
-                        // daybreak uses native fs so do not use nro_add_arg_file
-                        // otherwise it'll fail to open the folder...
-                        nro_launch(m_daybreak_path.value(), nro_add_arg(m_path));
-                    }
-                }));
-                return;
-            }
-
-            const auto& entry = GetEntry();
-
-            if (entry.type == FsDirEntryType_Dir) {
-                Scan(GetNewPathCurrent());
-            } else if (m_fs_type == FsType::Sd) {
-                // special case for nro
-                if (entry.GetExtension() == "nro") {
-                    App::Push(std::make_shared<OptionBox>("Launch "_i18n + entry.GetName() + '?',
-                        "No"_i18n, "Launch"_i18n, 1, [this](auto op_index){
-                            if (op_index && *op_index) {
-                                nro_launch(GetNewPathCurrent());
-                            }
-                        }));
-                } else if (App::GetInstallEnable() && IsExtension(entry.GetExtension(), INSTALL_EXTENSIONS)) {
-                    InstallFile(GetEntry());
-                } else {
-                    const auto assoc_list = FindFileAssocFor();
-                    if (!assoc_list.empty()) {
-                        // for (auto&e : assoc_list) {
-                        //     log_write("assoc got: %s\n", e.path.c_str());
-                        // }
-
-                        PopupList::Items items;
-                        for (const auto&p : assoc_list) {
-                            items.emplace_back(p.name);
-                        }
-
-                        const auto title = "Launch option for: "_i18n + GetEntry().name;
-                        App::Push(std::make_shared<PopupList>(
-                            title, items, [this, assoc_list](auto op_index){
-                                if (op_index) {
-                                    log_write("selected: %s\n", assoc_list[*op_index].name.c_str());
-                                    nro_launch(assoc_list[*op_index].path, nro_add_arg_file(GetNewPathCurrent()));
-                                } else {
-                                    log_write("pressed B to skip launch...\n");
-                                }
-                            }
-
-                        ));
-                    } else {
-                        log_write("assoc list is empty\n");
-                    }
-                }
-            }
+            m_menu->OnClick(this, m_fs_entry, GetEntry(), GetNewPathCurrent());
         }}),
 
         std::make_pair(Button::B, Action{"Back"_i18n, [this](){
+            if (!m_menu->IsTab() && App::GetApp()->m_controller.GotHeld(Button::R2)) {
+                m_menu->PromptIfShouldExit();
+                return;
+            }
+
             std::string_view view{m_path};
-            if (view != "/") {
+            if (view != m_fs->Root()) {
                 const auto end = view.find_last_of('/');
                 assert(end != view.npos);
 
                 if (end == 0) {
-                    Scan("/", true);
+                    Scan(m_fs->Root(), true);
                 } else {
                     Scan(view.substr(0, end), true);
+                }
+            } else {
+                if (!m_menu->IsTab()) {
+                    m_menu->PromptIfShouldExit();
                 }
             }
         }}),
 
         std::make_pair(Button::X, Action{"Options"_i18n, [this](){
-            auto options = std::make_shared<Sidebar>("File Options"_i18n, Sidebar::Side::RIGHT);
-            ON_SCOPE_EXIT(App::Push(options));
-
-            options->Add(std::make_shared<SidebarEntryCallback>("Sort By"_i18n, [this](){
-                auto options = std::make_shared<Sidebar>("Sort Options"_i18n, Sidebar::Side::RIGHT);
-                ON_SCOPE_EXIT(App::Push(options));
-
-                SidebarEntryArray::Items sort_items;
-                sort_items.push_back("Size"_i18n);
-                sort_items.push_back("Alphabetical"_i18n);
-
-                SidebarEntryArray::Items order_items;
-                order_items.push_back("Descending"_i18n);
-                order_items.push_back("Ascending"_i18n);
-
-                options->Add(std::make_shared<SidebarEntryArray>("Sort"_i18n, sort_items, [this](s64& index_out){
-                    m_sort.Set(index_out);
-                    SortAndFindLastFile();
-                }, m_sort.Get()));
-
-                options->Add(std::make_shared<SidebarEntryArray>("Order"_i18n, order_items, [this](s64& index_out){
-                    m_order.Set(index_out);
-                    SortAndFindLastFile();
-                }, m_order.Get()));
-
-                options->Add(std::make_shared<SidebarEntryBool>("Show Hidden"_i18n, m_show_hidden.Get(), [this](bool& v_out){
-                    m_show_hidden.Set(v_out);
-                    SortAndFindLastFile();
-                }, "Yes"_i18n, "No"_i18n));
-
-                options->Add(std::make_shared<SidebarEntryBool>("Folders First"_i18n, m_folders_first.Get(), [this](bool& v_out){
-                    m_folders_first.Set(v_out);
-                    SortAndFindLastFile();
-                }, "Yes"_i18n, "No"_i18n));
-
-                options->Add(std::make_shared<SidebarEntryBool>("Hidden Last"_i18n, m_hidden_last.Get(), [this](bool& v_out){
-                    m_hidden_last.Set(v_out);
-                    SortAndFindLastFile();
-                }, "Yes"_i18n, "No"_i18n));
-            }));
-
-            if (m_entries_current.size()) {
-                options->Add(std::make_shared<SidebarEntryCallback>("Cut"_i18n, [this](){
-                    if (!m_selected_count) {
-                        AddCurrentFileToSelection(SelectedType::Cut);
-                    } else {
-                        AddSelectedEntries(SelectedType::Cut);
-                    }
-                }, true));
-
-                options->Add(std::make_shared<SidebarEntryCallback>("Copy"_i18n, [this](){
-                    if (!m_selected_count) {
-                        AddCurrentFileToSelection(SelectedType::Copy);
-                    } else {
-                        AddSelectedEntries(SelectedType::Copy);
-                    }
-                }, true));
-
-                options->Add(std::make_shared<SidebarEntryCallback>("Delete"_i18n, [this](){
-                    if (!m_selected_count) {
-                        AddCurrentFileToSelection(SelectedType::Delete);
-                    } else {
-                        AddSelectedEntries(SelectedType::Delete);
-                    }
-                    log_write("clicked on delete\n");
-                    App::Push(std::make_shared<OptionBox>(
-                        "Delete Selected files?"_i18n, "No"_i18n, "Yes"_i18n, 0, [this](auto op_index){
-                            if (op_index && *op_index) {
-                                App::PopToMenu();
-                                OnDeleteCallback();
-                            }
-                        }
-                    ));
-                    log_write("pushed delete\n");
-                }));
+            if (App::GetApp()->m_controller.GotHeld(Button::R2)) {
+                DisplayAdvancedOptions();
+            } else {
+                DisplayOptions();
             }
-
-            if (!m_selected_files.empty() && (m_selected_type == SelectedType::Cut || m_selected_type == SelectedType::Copy)) {
-                options->Add(std::make_shared<SidebarEntryCallback>("Paste"_i18n, [this](){
-                    const std::string buf = "Paste "_i18n + std::to_string(m_selected_files.size()) + " file(s)?"_i18n;
-                    App::Push(std::make_shared<OptionBox>(
-                        buf, "No"_i18n, "Yes"_i18n, 0, [this](auto op_index){
-                        if (op_index && *op_index) {
-                            App::PopToMenu();
-                            OnPasteCallback();
-                        }
-                    }));
-                }));
-            }
-
-            // can't rename more than 1 file
-            if (m_entries_current.size() && !m_selected_count) {
-                options->Add(std::make_shared<SidebarEntryCallback>("Rename"_i18n, [this](){
-                    std::string out;
-                    const auto& entry = GetEntry();
-                    const auto name = entry.GetName();
-                    if (R_SUCCEEDED(swkbd::ShowText(out, "Set New File Name"_i18n.c_str(), name.c_str())) && !out.empty() && out != name) {
-                        App::PopToMenu();
-
-                        const auto src_path = GetNewPath(entry);
-                        const auto dst_path = GetNewPath(m_path, out);
-
-                        Result rc;
-                        if (entry.IsFile()) {
-                            rc = m_fs->RenameFile(src_path, dst_path);
-                        } else {
-                            rc = m_fs->RenameDirectory(src_path, dst_path);
-                        }
-
-                        if (R_SUCCEEDED(rc)) {
-                            Scan(m_path);
-                        } else {
-                            const auto msg = std::string("Failed to rename file: ") + entry.name;
-                            App::Push(std::make_shared<ErrorBox>(rc, msg.c_str()));
-                        }
-                    }
-                }));
-            }
-
-            // if install is enabled, check if all currently selected files are installable.
-            if (m_entries_current.size() && App::GetInstallEnable()) {
-                bool should_install = true;
-                if (!m_selected_count) {
-                    should_install = IsExtension(GetEntry().GetExtension(), INSTALL_EXTENSIONS);
-                } else {
-                    const auto entries = GetSelectedEntries();
-                    for (auto&e : entries) {
-                        if (!IsExtension(e.GetExtension(), INSTALL_EXTENSIONS)) {
-                            should_install = false;
-                            break;
-                        }
-                    }
-                }
-
-                if (should_install) {
-                    options->Add(std::make_shared<SidebarEntryCallback>("Install"_i18n, [this](){
-                        if (!m_selected_count) {
-                            InstallFile(GetEntry());
-                        } else {
-                            InstallFiles(GetSelectedEntries());
-                        }
-                    }));
-                }
-            }
-
-            options->Add(std::make_shared<SidebarEntryCallback>("Advanced"_i18n, [this](){
-                auto options = std::make_shared<Sidebar>("Advanced Options"_i18n, Sidebar::Side::RIGHT);
-                ON_SCOPE_EXIT(App::Push(options));
-
-                options->Add(std::make_shared<SidebarEntryCallback>("Create File"_i18n, [this](){
-                    std::string out;
-                    if (R_SUCCEEDED(swkbd::ShowText(out, "Set File Name"_i18n.c_str())) && !out.empty()) {
-                        App::PopToMenu();
-
-                        fs::FsPath full_path;
-                        if (out[0] == '/') {
-                            full_path = out;
-                        } else {
-                            full_path = fs::AppendPath(m_path, out);
-                        }
-
-                        m_fs->CreateDirectoryRecursivelyWithPath(full_path);
-                        if (R_SUCCEEDED(m_fs->CreateFile(full_path, 0, 0))) {
-                            log_write("created file: %s\n", full_path.s);
-                            Scan(m_path);
-                        } else {
-                            log_write("failed to create file: %s\n", full_path.s);
-                        }
-                    }
-                }));
-
-                options->Add(std::make_shared<SidebarEntryCallback>("Create Folder"_i18n, [this](){
-                    std::string out;
-                    if (R_SUCCEEDED(swkbd::ShowText(out, "Set Folder Name"_i18n.c_str())) && !out.empty()) {
-                        App::PopToMenu();
-
-                        fs::FsPath full_path;
-                        if (out[0] == '/') {
-                            full_path = out;
-                        } else {
-                            full_path = fs::AppendPath(m_path, out);
-                        }
-
-                        if (R_SUCCEEDED(m_fs->CreateDirectoryRecursively(full_path))) {
-                            log_write("created dir: %s\n", full_path.s);
-                            Scan(m_path);
-                        } else {
-                            log_write("failed to create dir: %s\n", full_path.s);
-                        }
-                    }
-                }));
-
-                if (m_fs_type == FsType::Sd && m_entries_current.size() && !m_selected_count && GetEntry().IsFile() && GetEntry().file_size < 1024*64) {
-                    options->Add(std::make_shared<SidebarEntryCallback>("View as text (unfinished)"_i18n, [this](){
-                        App::Push(std::make_shared<fileview::Menu>(GetNewPathCurrent()));
-                    }));
-                }
-
-                if (m_fs_type == FsType::Sd && m_entries_current.size()) {
-                    if (App::GetInstallEnable() && HasTypeInSelectedEntries(FsDirEntryType_File) && !m_selected_count && (GetEntry().GetExtension() == "nro" || !FindFileAssocFor().empty())) {
-                        options->Add(std::make_shared<SidebarEntryCallback>("Install Forwarder"_i18n, [this](){;
-                            if (App::GetInstallPrompt()) {
-                                App::Push(std::make_shared<OptionBox>(
-                                    "WARNING: Installing forwarders will lead to a ban!"_i18n,
-                                    "Back"_i18n, "Install"_i18n, 0, [this](auto op_index){
-                                        if (op_index && *op_index) {
-                                            InstallForwarder();
-                                        }
-                                    }
-                                ));
-                            } else {
-                                InstallForwarder();
-                            }
-                        }));
-                    }
-                }
-
-                options->Add(std::make_shared<SidebarEntryBool>("Ignore read only"_i18n, m_ignore_read_only.Get(), [this](bool& v_out){
-                    m_ignore_read_only.Set(v_out);
-                    m_fs->SetIgnoreReadOnly(v_out);
-                }, "Yes"_i18n, "No"_i18n));
-
-                SidebarEntryArray::Items mount_items;
-                mount_items.push_back("Sd"_i18n);
-                mount_items.push_back("Image System memory"_i18n);
-                mount_items.push_back("Image microSD card"_i18n);
-
-                options->Add(std::make_shared<SidebarEntryArray>("Mount"_i18n, mount_items, [this](s64& index_out){
-                    App::PopToMenu();
-                    m_mount.Set(index_out);
-                    SetFs("/", index_out);
-                }, m_mount.Get()));
-            }));
         }})
     );
 
-    const Vec4 v{75, GetY() + 1.f + 42.f, 1220.f-45.f*2, 60};
-    m_list = std::make_unique<List>(1, 8, m_pos, v);
+    log_write("setting side\n");
+    SetSide(m_side);
 
-    fs::FsPath buf;
-    ini_gets("paths", "last_path", "/", buf, sizeof(buf), App::CONFIG_PATH);
-    SetFs(buf, m_mount.Get());
+    log_write("getting path\n");
+    auto buf = path;
+    if (path.empty() && entry.IsSd()) {
+        ini_gets("paths", "last_path", entry.root, buf, sizeof(buf), App::CONFIG_PATH);
+    }
+
+    // in case the above fails.
+    if (buf.empty()) {
+        buf = entry.root;
+    }
+
+    log_write("setting fs\n");
+    SetFs(fs, buf, entry);
+    log_write("set fs\n");
 }
 
-Menu::~Menu() {
-    ini_puts("paths", "last_path", m_path, App::CONFIG_PATH);
+FsView::FsView(FsView* view, ViewSide side) : FsView{view->m_menu, view->m_fs, view->m_path, view->m_fs_entry, side} {
+
 }
 
-void Menu::Update(Controller* controller, TouchInfo* touch) {
-    MenuBase::Update(controller, touch);
-    m_list->OnUpdate(controller, touch, m_entries_current.size(), [this](auto i) {
-        if (m_index == i) {
+FsView::FsView(Base* menu, ViewSide side) : FsView{menu, menu->CreateFs(FS_ENTRY_DEFAULT), {}, FS_ENTRY_DEFAULT, side} {
+
+}
+
+FsView::~FsView() {
+    if (m_title_info_initialized) {
+        title::Exit();
+    }
+
+    // don't store mount points for non-sd card paths.
+    if (IsSd() && !m_entries_current.empty()) {
+        ini_puts("paths", "last_path", m_path, App::CONFIG_PATH);
+        ini_puts("paths", "last_file", GetEntry().name, App::CONFIG_PATH);
+    }
+}
+
+void FsView::Update(Controller* controller, TouchInfo* touch) {
+    m_list->OnUpdate(controller, touch, m_index, m_entries_current.size(), [this, controller](bool touch, auto i) {
+        if (touch && m_index == i) {
             FireAction(Button::A);
         } else {
-            App::PlaySoundEffect(SoundEffect_Focus);
+            App::PlaySoundEffect(SoundEffect::Focus);
+            auto old_index = m_index;
             SetIndex(i);
+            const auto new_index = m_index;
+
+            // if L2 is helt, select all between old and new index.
+            if (old_index != new_index && controller->GotHeld(Button::L2)) {
+                const auto inc = old_index < new_index ? +1 : -1;
+
+                while (old_index != new_index) {
+                    old_index += inc;
+
+                    auto& e = GetEntry(old_index);
+                    e.selected ^= 1;
+                    if (e.selected) {
+                        m_selected_count++;
+                    } else {
+                        m_selected_count--;
+                    }
+                }
+            }
         }
     });
 }
 
-void Menu::Draw(NVGcontext* vg, Theme* theme) {
-    MenuBase::Draw(vg, theme);
-
+void FsView::Draw(NVGcontext* vg, Theme* theme) {
     const auto& text_col = theme->GetColour(ThemeEntryID_TEXT);
 
     if (m_entries_current.empty()) {
-        gfx::drawTextArgs(vg, SCREEN_WIDTH / 2.f, SCREEN_HEIGHT / 2.f, 36.f, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE, theme->GetColour(ThemeEntryID_TEXT_INFO), "Empty..."_i18n.c_str());
+        gfx::drawTextArgs(vg, GetX() + GetW() / 2.f, GetY() + GetH() / 2.f, 36.f, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE, theme->GetColour(ThemeEntryID_TEXT_INFO), "Empty..."_i18n.c_str());
         return;
     }
 
     constexpr float text_xoffset{15.f};
+    bool got_dir_count = false;
 
-    m_list->Draw(vg, theme, m_entries_current.size(), [this, text_col](auto* vg, auto* theme, auto v, auto i) {
+    m_list->Draw(vg, theme, m_entries_current.size(), [this, text_col, &got_dir_count](auto* vg, auto* theme, auto& v, auto i) {
         const auto& [x, y, w, h] = v;
         auto& e = GetEntry(i);
 
-        if (e.IsDir()) {
-            if (e.file_count == -1 && e.dir_count == -1) {
-                const auto full_path = GetNewPath(e);
-                m_fs->DirGetEntryCount(full_path, FsDirOpenMode_ReadFiles | FsDirOpenMode_NoFileSize, &e.file_count);
-                m_fs->DirGetEntryCount(full_path, FsDirOpenMode_ReadDirs | FsDirOpenMode_NoFileSize, &e.dir_count);
-            }
-        } else if (!e.checked_extension) {
-            e.checked_extension = true;
-            if (auto ext = std::strrchr(e.name, '.')) {
-                e.extension = ext+1;
-            }
-        }
-
-        if (e.IsSelected()) {
-            gfx::drawText(vg, Vec2{x - 10.f, y + (h / 2.f) - (24.f / 2)}, 24.f, "\uE14B", nullptr, NVG_ALIGN_RIGHT | NVG_ALIGN_TOP, theme->GetColour(ThemeEntryID_TEXT_SELECTED));
-        }
-
         auto text_id = ThemeEntryID_TEXT;
-        if (m_index == i) {
+        const auto selected = m_index == i;
+        if (selected) {
             text_id = ThemeEntryID_TEXT_SELECTED;
             gfx::drawRectOutline(vg, theme, 4.f, v);
         } else {
@@ -693,7 +558,7 @@ void Menu::Draw(NVGcontext* vg, Theme* theme) {
             } else if (IsExtension(ext, INSTALL_EXTENSIONS)) {
                 // todo: maybe replace this icon with something else?
                 icon = ThemeEntryID_ICON_NRO;
-            } else if (IsExtension(ext, "zip")) {
+            } else if (IsExtension(ext, ZIP_EXTENSIONS)) {
                 icon = ThemeEntryID_ICON_ZIP;
             } else if (IsExtension(ext, "nro")) {
                 icon = ThemeEntryID_ICON_NRO;
@@ -702,92 +567,245 @@ void Menu::Draw(NVGcontext* vg, Theme* theme) {
             DrawElement(x + text_xoffset, y + 5, 50, 50, icon);
         }
 
-        nvgSave(vg);
-        nvgIntersectScissor(vg, x + text_xoffset+65, y, w-(x+text_xoffset+65+50), h);
-            gfx::drawText(vg, x + text_xoffset+65, y + (h / 2.f), 20.f, e.name, NULL, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE, theme->GetColour(text_id));
-        nvgRestore(vg);
+        if (e.IsSelected()) {
+            gfx::drawText(vg, x + text_xoffset + 50 / 2, y + (h / 2.f) - (24.f / 2), 24.f, "\uE14B", nullptr, NVG_ALIGN_CENTER | NVG_ALIGN_TOP, theme->GetColour(ThemeEntryID_TEXT_SELECTED));
+        }
 
-        if (e.IsDir()) {
-            gfx::drawTextArgs(vg, x + w - text_xoffset, y + (h / 2.f) - 3, 16.f, NVG_ALIGN_RIGHT | NVG_ALIGN_BOTTOM, theme->GetColour(text_id), "%zd files"_i18n.c_str(), e.file_count);
-            gfx::drawTextArgs(vg, x + w - text_xoffset, y + (h / 2.f) + 3, 16.f, NVG_ALIGN_RIGHT | NVG_ALIGN_TOP, theme->GetColour(text_id), "%zd dirs"_i18n.c_str(), e.dir_count);
-        } else {
-            if (!e.time_stamp.is_valid) {
-                const auto path = GetNewPath(e);
-                m_fs->GetFileTimeStampRaw(path, &e.time_stamp);
+        if (e.application_id && !e.title_lookup_complete) {
+            if (const auto data = title::GetAsync(e.application_id)) {
+                e.title_lookup_complete = true;
+                if (data->status == title::NacpLoadStatus::Loaded && data->lang.name[0]) {
+                    e.display_name = e.name;
+                    e.display_name += " - ";
+                    e.display_name += data->lang.name;
+                }
             }
+        }
+
+        m_scroll_name.Draw(vg, selected, x + text_xoffset+65, y + (h / 2.f), w-(75+text_xoffset+65+50), 20, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE, theme->GetColour(text_id), e.GetDisplayName());
+
+        if (e.IsDir() && !m_fs_entry.IsNoStatDir() && (e.dir_count != -1 || !e.done_stat)) {
+            // NOTE: this takes longer than 16ms when opening a new folder due to it
+            // checking all 9 folders at once.
+            if (!got_dir_count && !e.done_stat && e.file_count == -1 && e.dir_count == -1) {
+                got_dir_count = true;
+                e.done_stat = true;
+                m_fs->DirGetEntryCount(GetNewPath(e), &e.file_count, &e.dir_count);
+            }
+
+            if (e.file_count != -1) {
+                gfx::drawTextArgs(vg, x + w - text_xoffset, y + (h / 2.f) - 3, 16.f, NVG_ALIGN_RIGHT | NVG_ALIGN_BOTTOM, theme->GetColour(ThemeEntryID_TEXT_INFO), "%zd files"_i18n.c_str(), e.file_count);
+            }
+            if (e.dir_count != -1) {
+                gfx::drawTextArgs(vg, x + w - text_xoffset, y + (h / 2.f) + 3, 16.f, NVG_ALIGN_RIGHT | NVG_ALIGN_TOP, theme->GetColour(ThemeEntryID_TEXT_INFO), "%zd dirs"_i18n.c_str(), e.dir_count);
+            }
+        } else if (e.IsFile() && !m_fs_entry.IsNoStatFile() && (e.file_size != -1 || !e.time_stamp.is_valid)) {
+            if (!e.time_stamp.is_valid && !e.done_stat) {
+                e.done_stat = true;
+                const auto path = GetNewPath(e);
+                if (m_fs->IsNative()) {
+                    m_fs->GetFileTimeStampRaw(path, &e.time_stamp);
+                } else {
+                    m_fs->FileGetSizeAndTimestamp(path, &e.time_stamp, &e.file_size);
+                }
+            }
+
             const auto t = (time_t)(e.time_stamp.modified);
             struct tm tm{};
             localtime_r(&t, &tm);
-            gfx::drawTextArgs(vg, x + w - text_xoffset, y + (h / 2.f) + 3, 16.f, NVG_ALIGN_RIGHT | NVG_ALIGN_TOP, theme->GetColour(text_id), "%02u/%02u/%u", tm.tm_mday, tm.tm_mon + 1, tm.tm_year + 1900);
-            if ((double)e.file_size / 1024.0 / 1024.0 <= 0.009) {
-                gfx::drawTextArgs(vg, x + w - text_xoffset, y + (h / 2.f) - 3, 16.f, NVG_ALIGN_RIGHT | NVG_ALIGN_BOTTOM, theme->GetColour(text_id), "%.2f KiB", (double)e.file_size / 1024.0);
-            } else {
-                gfx::drawTextArgs(vg, x + w - text_xoffset, y + (h / 2.f) - 3, 16.f, NVG_ALIGN_RIGHT | NVG_ALIGN_BOTTOM, theme->GetColour(text_id), "%.2f MiB", (double)e.file_size / 1024.0 / 1024.0);
-            }
+
+            gfx::drawTextArgs(vg, x + w - text_xoffset, y + (h / 2.f) + 3, 16.f, NVG_ALIGN_RIGHT | NVG_ALIGN_TOP, theme->GetColour(ThemeEntryID_TEXT_INFO), "%02u/%02u/%u", tm.tm_mday, tm.tm_mon + 1, tm.tm_year + 1900);
+            gfx::drawTextArgs(vg, x + w - text_xoffset, y + (h / 2.f) - 3, 16.f, NVG_ALIGN_RIGHT | NVG_ALIGN_BOTTOM, theme->GetColour(ThemeEntryID_TEXT_INFO), "%s", utils::formatSizeStorage(e.file_size).c_str());
         }
     });
 }
 
-void Menu::OnFocusGained() {
-    MenuBase::OnFocusGained();
+void FsView::OnFocusGained() {
+    Widget::OnFocusGained();
     if (m_entries.empty()) {
         if (m_path.empty()) {
-            Scan("/");
+            Scan(m_fs->Root());
         } else {
             Scan(m_path);
         }
-    }
 
-    if (!m_loaded_assoc_entries) {
-        m_loaded_assoc_entries = true;
-        log_write("loading assoc entries\n");
-        LoadAssocEntries();
+        if (!m_entries.empty()) {
+            LastFile last_file{};
+            if (ini_gets("paths", "last_file", "", last_file.name, sizeof(last_file.name), App::CONFIG_PATH)) {
+                SetIndexFromLastFile(last_file);
+            }
+        }
     }
 }
 
-void Menu::SetIndex(s64 index) {
+void FsView::SetSide(ViewSide side) {
+    m_side = side;
+
+    const auto pos = m_menu->GetPos();
+    this->SetPos(pos);
+    Vec4 v{75, GetY() + 1.f + 42.f, 1220.f - 45.f * 2, 60};
+
+    if (m_menu->IsSplitScreen()) {
+        if (m_side == ViewSide::Left) {
+            this->SetW(pos.w / 2 - pos.x / 2);
+            this->SetX(pos.x / 2 + 20.f);
+        } else if (m_side == ViewSide::Right) {
+            this->SetW(pos.w / 2 - pos.x / 2);
+            this->SetX(pos.x / 2 + SCREEN_WIDTH / 2);
+        }
+
+        v.w /= 2;
+        v.w -= v.x / 2;
+
+        if (m_side == ViewSide::Left) {
+            v.x = v.x / 2 + 20.f;
+        } else if (m_side == ViewSide::Right) {
+            v.x = v.x / 2 + SCREEN_WIDTH / 2;
+        }
+    }
+
+    m_list = std::make_unique<List>(1, 8, m_pos, v);
+    if (m_menu->IsSplitScreen()) {
+        m_list->SetPageJump(false);
+    }
+
+    // reset scroll position.
+    m_scroll_name.Reset();
+}
+
+void FsView::OnClick() {
+    if (IsSd() && m_is_update_folder && m_daybreak_path.has_value()) {
+        App::Push<OptionBox>("Open with DayBreak?"_i18n, "No"_i18n, "Yes"_i18n, 1, [this](auto op_index){
+            if (op_index && *op_index) {
+                // daybreak uses native fs so do not use nro_add_arg_file
+                // otherwise it'll fail to open the folder...
+                nro_launch(m_daybreak_path.value(), nro_add_arg(m_path));
+            }
+        });
+        return;
+    }
+
+    const auto& entry = GetEntry();
+
+    if (entry.type == FsDirEntryType_Dir) {
+        Scan(GetNewPathCurrent());
+    } else {
+        // special case for nro
+        if (IsSd() && IsSamePath(entry.GetExtension(), "nro")) {
+            App::Push<OptionBox>(i18n::Reorder("Launch ", entry.GetName()) + '?',
+                "No"_i18n, "Launch"_i18n, 1, [this](auto op_index){
+                    if (op_index && *op_index) {
+                        nro_launch(GetNewPathCurrent());
+                    }
+                });
+        } else if (IsExtension(entry.GetExtension(), NCA_EXTENSIONS)) {
+            MountFileFs(devoptab::MountNca, devoptab::UmountNeworkDevice);
+        } else if (IsExtension(entry.GetExtension(), NSP_EXTENSIONS)) {
+            MountFileFs(devoptab::MountNsp, devoptab::UmountNeworkDevice);
+        } else if (IsExtension(entry.GetExtension(), XCI_EXTENSIONS)) {
+            MountFileFs(devoptab::MountXci, devoptab::UmountNeworkDevice);
+        } else if (IsExtension(entry.GetExtension(), "zip")) {
+            MountFileFs(devoptab::MountZip, devoptab::UmountNeworkDevice);
+        } else if (IsExtension(entry.GetExtension(), "bfsar")) {
+            MountFileFs(devoptab::MountBfsar, devoptab::UmountNeworkDevice);
+        } else if (IsExtension(entry.GetExtension(), MUSIC_EXTENSIONS)) {
+            App::Push<music::Menu>(GetFs(), GetNewPathCurrent());
+        } else if (IsExtension(entry.GetExtension(), IMAGE_EXTENSIONS)) {
+            App::Push<imageview::Menu>(GetFs(), GetNewPathCurrent());
+        }
+#ifdef ENABLE_LIBUSBDVD
+        else if (IsExtension(entry.GetExtension(), CDDVD_EXTENSIONS)) {
+            std::shared_ptr<CUSBDVD> usbdvd;
+
+            if (entry.GetExtension() == "cue") {
+                const auto cue_path = GetNewPathCurrent();
+                fs::FsPath bin_path = cue_path;
+                std::strcpy(std::strstr(bin_path, ".cue"), ".bin");
+                if (m_fs->FileExists(bin_path)) {
+                    usbdvd = std::make_shared<CUSBDVD>(cue_path, bin_path);
+                }
+            } else {
+                usbdvd = std::make_shared<CUSBDVD>(GetNewPathCurrent());
+            }
+
+            if (usbdvd && usbdvd->usbdvd_drive_ctx.fs.mounted) {
+                auto fs = std::make_shared<FsStdioWrapper>(usbdvd->usbdvd_drive_ctx.fs.mountpoint, [usbdvd](){
+                    // dummy func to keep shared_ptr alive until fs is closed.
+                });
+
+                MountFsHelper(fs, usbdvd->usbdvd_drive_ctx.fs.disc_fstype);
+                log_write("[USBDVD] mounted\n");
+            } else {
+                log_write("[USBDVD] failed to mount\n");
+            }
+        }
+#endif // ENABLE_LIBUSBDVD
+        else if (IsExtension(entry.GetExtension(), INSTALL_EXTENSIONS)) {
+            InstallFiles();
+        } else if (IsSd()) {
+            const auto assoc_list = m_menu->FindFileAssocFor();
+            if (!assoc_list.empty()) {
+                // for (auto&e : assoc_list) {
+                //     log_write("assoc got: %s\n", e.path.c_str());
+                // }
+
+                PopupList::Items items;
+                for (const auto&p : assoc_list) {
+                    items.emplace_back(p.name);
+                }
+
+                const auto title = "Launch option for: "_i18n + GetEntry().name;
+                App::Push<PopupList>(
+                    title, items, [this, assoc_list](auto op_index){
+                        if (op_index) {
+                            log_write("selected: %s\n", assoc_list[*op_index].name.c_str());
+                            nro_launch(assoc_list[*op_index].path, nro_add_arg_file(GetNewPathCurrent()));
+                        } else {
+                            log_write("pressed B to skip launch...\n");
+                        }
+                    }
+
+                );
+            } else {
+                log_write("assoc list is empty\n");
+            }
+        }
+    }
+}
+
+void FsView::SetIndex(s64 index) {
     m_index = index;
     if (!m_index) {
         m_list->SetYoff();
     }
 
-    if (!m_entries_current.empty() && !GetEntry().checked_internal_extension && GetEntry().extension == "zip") {
+    if (IsSd() && !m_entries_current.empty() && !GetEntry().checked_internal_extension && IsSamePath(GetEntry().GetExtension(), "zip")) {
         GetEntry().checked_internal_extension = true;
 
-        if (auto zfile = unzOpen64(GetNewPathCurrent())) {
-            ON_SCOPE_EXIT(unzClose(zfile));
-            unz_global_info gi{};
-            // only check first entry (i think RA does the same)
-            if (UNZ_OK == unzGetGlobalInfo(zfile, &gi) && gi.number_entry >= 1) {
-                fs::FsPath filename_inzip{};
-                unz_file_info64 file_info{};
-                if (UNZ_OK == unzOpenCurrentFile(zfile)) {
-                    ON_SCOPE_EXIT(unzCloseCurrentFile(zfile));
-                    if (UNZ_OK == unzGetCurrentFileInfo64(zfile, &file_info, filename_inzip, sizeof(filename_inzip), NULL, 0, NULL, 0)) {
-                        if (auto ext = std::strrchr(filename_inzip, '.')) {
-                            GetEntry().internal_name = filename_inzip.toString();
-                            GetEntry().internal_extension = ext+1;
-                        }
-                    }
-                }
+        TimeStamp ts;
+        fs::FsPath filename_inzip{};
+        if (R_SUCCEEDED(mz::PeekFirstFileName(GetFs(), GetNewPathCurrent(), filename_inzip))) {
+            if (auto ext = std::strrchr(filename_inzip, '.')) {
+                GetEntry().internal_name = filename_inzip.toString();
+                GetEntry().internal_extension = ext+1;
             }
+            log_write("\tzip, time taken: %.2fs %zums\n", ts.GetSecondsD(), ts.GetMs());
         }
     }
 
-    UpdateSubheading();
+    m_menu->UpdateSubheading();
 }
 
-void Menu::InstallForwarder() {
-    if (GetEntry().GetExtension() == "nro") {
-        if (R_FAILED(homebrew::Menu::InstallHomebrewFromPath(GetNewPathCurrent()))) {
-            log_write("failed to create forwarder\n");
-        }
+void FsView::InstallForwarder() {
+    if (IsSamePath(GetEntry().GetExtension(), "nro")) {
+        const auto path = GetNewPathCurrent();
+        homebrew::Menu::ShowForwarderForm(path);
         return;
     }
 
-    const auto assoc_list = FindFileAssocFor();
+    const auto assoc_list = m_menu->FindFileAssocFor();
     if (assoc_list.empty()) {
-        log_write("failed to find assoc for: %s ext: %s\n", GetEntry().name, GetEntry().extension.c_str());
+        log_write("failed to find assoc for: %s ext: %s\n", GetEntry().name, GetEntry().GetExtension().c_str());
         return;
     }
 
@@ -797,137 +815,275 @@ void Menu::InstallForwarder() {
     }
 
     const auto title = std::string{"Select launcher for: "_i18n} + GetEntry().name;
-    App::Push(std::make_shared<PopupList>(
+    App::Push<PopupList>(
         title, items, [this, assoc_list](auto op_index){
             if (op_index) {
                 const auto assoc = assoc_list[*op_index];
-                log_write("pushing it\n");
-                App::Push(std::make_shared<ProgressBox>("Installing Forwarder"_i18n, [assoc, this](auto pbox) -> bool {
-                    log_write("inside callback\n");
-
-                    NroEntry nro{};
-                    log_write("parsing nro\n");
-                    if (R_FAILED(nro_parse(assoc.path, nro))) {
-                        log_write("failed nro parse\n");
-                        return false;
-                    }
-                    log_write("got nro data\n");
-                    std::string file_name = GetEntry().GetInternalName();
-                    std::string extension = GetEntry().GetInternalExtension();
-
-                    if (auto pos = file_name.find_last_of('.'); pos != std::string::npos) {
-                        log_write("got filename\n");
-                        file_name = file_name.substr(0, pos);
-                        log_write("got filename2: %s\n\n", file_name.c_str());
-                    }
-
-                    const auto db_indexs = GetRomDatabaseFromPath(m_path);
-
-                    OwoConfig config{};
-                    config.nro_path = assoc.path.toString();
-                    config.args = nro_add_arg_file(GetNewPathCurrent());
-                    config.name = nro.nacp.lang[0].name + std::string{" | "} + file_name;
-                    // config.name = file_name;
-                    config.nacp = nro.nacp;
-                    config.icon = GetRomIcon(m_fs.get(), pbox, file_name, extension, db_indexs, nro);
-
-                    return R_SUCCEEDED(App::Install(pbox, config));
-                }));
+                ShowForwarderEditor(assoc, GetRomDatabaseFromPath(m_path), GetEntry(), GetNewPathCurrent());
             } else {
                 log_write("pressed B to skip launch...\n");
             }
         }
-    ));
+    );
 }
 
-void Menu::InstallFile(const FileEntry& target) {
-    std::vector<FileEntry> targets{target};
-    InstallFiles(targets);
-}
+void FsView::InstallFiles() {
+    if (!App::GetInstallEnable()) {
+        App::ShowEnableInstallPrompt();
+        return;
+    }
 
-void Menu::InstallFiles(const std::vector<FileEntry>& targets) {
-    App::Push(std::make_shared<OptionBox>("Install Selected files?"_i18n, "No"_i18n, "Yes"_i18n, 0, [this, targets](auto op_index){
+    const auto targets = GetSelectedEntries();
+
+    App::Push<OptionBox>("Install Selected files?"_i18n, "No"_i18n, "Yes"_i18n, 0, [this, targets](auto op_index){
         if (op_index && *op_index) {
             App::PopToMenu();
 
-            App::Push(std::make_shared<ui::ProgressBox>("Installing App"_i18n, [this, targets](auto pbox) mutable -> bool {
+            App::Push<ui::ProgressBox>(0, "Installing "_i18n, "", [this, targets](auto pbox) -> Result {
                 for (auto& e : targets) {
-                    const auto rc = yati::InstallFromFile(pbox, &m_fs->m_fs, GetNewPath(e));
-                    if (rc == yati::Result_Cancelled) {
-                        break;
-                    } else if (R_FAILED(rc)) {
-                        return false;
-                    } else {
-                        App::Notify("Installed " + e.GetName());
-                    }
+                    R_TRY(yati::InstallFromFile(pbox, m_fs.get(), GetNewPath(e)));
+                    App::Notify(i18n::Reorder("Installed ", e.GetName()));
                 }
 
-                return true;
-            }));
+                R_SUCCEED();
+            }, [this](Result rc){
+                App::PushErrorBox(rc, "File install failed!"_i18n);
+            }, ui::ProgressBoxOption::ScreenToggle);
         }
-    }));
+    });
 }
 
-auto Menu::Scan(const fs::FsPath& new_path, bool is_walk_up) -> Result {
+void FsView::UnzipFiles(fs::FsPath dir_path) {
+    const auto targets = GetSelectedEntries();
+
+    // set to current path.
+    if (dir_path.empty()) {
+        dir_path = m_path;
+    }
+
+    App::Push<ui::ProgressBox>(0, "Extracting "_i18n, "", [this, dir_path, targets](auto pbox) -> Result {
+        const auto is_hdd_fs = m_fs->Root().starts_with("ums");
+
+        for (auto& e : targets) {
+            pbox->SetTitle(e.GetName());
+            const auto zip_out = GetNewPath(e);
+            R_TRY(thread::TransferUnzipAll(pbox, zip_out, m_fs.get(), dir_path, nullptr, is_hdd_fs ? thread::Mode::SingleThreaded : thread::Mode::SingleThreadedIfSmaller));
+        }
+
+        R_SUCCEED();
+    }, [this](Result rc){
+        App::PushErrorBox(rc, "Extract failed!"_i18n);
+
+        if (R_SUCCEEDED(rc)) {
+            App::Notify("Extract success!"_i18n);
+        }
+
+        Scan(m_path);
+        log_write("did extract\n");
+    });
+}
+
+void FsView::ZipFiles(fs::FsPath zip_out) {
+    const auto targets = GetSelectedEntries();
+
+    // set to current path.
+    if (zip_out.empty()) {
+        if (std::size(targets) == 1) {
+            const auto name = targets[0].name;
+            const auto ext = std::strrchr(targets[0].name, '.');
+            fs::FsPath file_path;
+            if (!ext) {
+                std::snprintf(file_path, sizeof(file_path), "%s.zip", name);
+            } else {
+                std::snprintf(file_path, sizeof(file_path), "%.*s.zip", (int)(ext - name), name);
+            }
+            zip_out = fs::AppendPath(m_path, file_path);
+            log_write("zip out: %s name: %s file_path: %s\n", zip_out.s, name, file_path.s);
+        } else {
+            // loop until we find an unused file name.
+            for (u64 i = 0; ; i++) {
+                fs::FsPath file_path = "Archive.zip";
+                if (i) {
+                    std::snprintf(file_path, sizeof(file_path), "Archive (%zu).zip", i);
+                }
+
+                zip_out = fs::AppendPath(m_path, file_path);
+                if (!m_fs->FileExists(zip_out)) {
+                    break;
+                }
+            }
+        }
+    } else {
+        if (!std::string_view(zip_out).ends_with(".zip")) {
+            zip_out += ".zip";
+        }
+    }
+
+    App::Push<ui::ProgressBox>(0, "Compressing "_i18n, "", [this, zip_out, targets](auto pbox) -> Result {
+        const auto t = std::time(NULL);
+        const auto tm = std::localtime(&t);
+        const auto is_hdd_fs = m_fs->Root().starts_with("ums");
+
+        // pre-calculate the time rather than calculate it in the loop.
+        zip_fileinfo zip_info{};
+        zip_info.tmz_date.tm_sec = tm->tm_sec;
+        zip_info.tmz_date.tm_min = tm->tm_min;
+        zip_info.tmz_date.tm_hour = tm->tm_hour;
+        zip_info.tmz_date.tm_mday = tm->tm_mday;
+        zip_info.tmz_date.tm_mon = tm->tm_mon;
+        zip_info.tmz_date.tm_year = tm->tm_year;
+
+        zlib_filefunc64_def file_func;
+        mz::FileFuncStdio(&file_func);
+
+        auto zfile = zipOpen2_64(zip_out, APPEND_STATUS_CREATE, nullptr, &file_func);
+        R_UNLESS(zfile, Result_ZipOpen2_64);
+        ON_SCOPE_EXIT(zipClose(zfile, "sphaira v" APP_DISPLAY_VERSION));
+
+        const auto zip_add = [&](const fs::FsPath& file_path) -> Result {
+            // the file name needs to be relative to the current directory.
+            const char* file_name_in_zip = file_path.s + std::strlen(m_path);
+
+            // strip root path (/ or ums0:)
+            if (!std::strncmp(file_name_in_zip, m_fs->Root(), std::strlen(m_fs->Root()))) {
+                file_name_in_zip += std::strlen(m_fs->Root());
+            }
+
+            // root paths are banned in zips, they will warn when extracting otherwise.
+            while (file_name_in_zip[0] == '/') {
+                file_name_in_zip++;
+            }
+
+            pbox->NewTransfer(file_name_in_zip);
+
+            if (ZIP_OK != zipOpenNewFileInZip(zfile, file_name_in_zip, &zip_info, NULL, 0, NULL, 0, NULL, Z_DEFLATED, Z_DEFAULT_COMPRESSION)) {
+                log_write("failed to add zip for %s\n", file_path.s);
+                R_THROW(Result_ZipOpenNewFileInZip);
+            }
+            ON_SCOPE_EXIT(zipCloseFileInZip(zfile));
+
+            return thread::TransferZip(pbox, zfile, m_fs.get(), file_path, nullptr, is_hdd_fs ? thread::Mode::SingleThreaded : thread::Mode::SingleThreadedIfSmaller);
+        };
+
+        for (auto& e : targets) {
+            pbox->SetTitle(e.GetName());
+            if (e.IsFile()) {
+                const auto file_path = GetNewPath(e);
+                R_TRY(zip_add(file_path));
+            } else {
+                FsDirCollections collections;
+                get_collections(GetNewPath(e), e.name, collections);
+
+                for (const auto& collection : collections) {
+                    for (const auto& file : collection.files) {
+                        const auto file_path = fs::AppendPath(collection.path, file.name);
+                        R_TRY(zip_add(file_path));
+                    }
+                }
+            }
+        }
+
+        R_SUCCEED();
+    }, [this](Result rc){
+        App::PushErrorBox(rc, "Compress failed!"_i18n);
+
+        if (R_SUCCEEDED(rc)) {
+            App::Notify("Compress success!"_i18n);
+        }
+
+        Scan(m_path);
+        log_write("did compress\n");
+    });
+}
+
+auto FsView::Scan(fs::FsPath new_path, bool is_walk_up) -> Result {
+    App::SetBoostMode(true);
+    ON_SCOPE_EXIT(App::SetBoostMode(false));
+
+    // ensure that we have a slash as part of the file name.
+    if (!std::strchr(new_path, '/')) {
+        std::strcat(new_path, "/");
+    }
+
     log_write("new scan path: %s\n", new_path.s);
     if (!is_walk_up && !m_path.empty() && !m_entries_current.empty()) {
         const LastFile f(GetEntry().name, m_index, m_list->GetYoff(), m_entries_current.size());
         m_previous_highlighted_file.emplace_back(f);
     }
 
+    g_change_signalled = false;
     m_path = new_path;
     m_entries.clear();
-    m_index = 0;
-    m_list->SetYoff(0);
-    SetTitleSubHeading(m_path);
-
-    if (m_selected_type == SelectedType::None) {
-        ResetSelection();
-    }
-
-    FsDir d;
-    R_TRY(m_fs->OpenDirectory(new_path, FsDirOpenMode_ReadDirs | FsDirOpenMode_ReadFiles, &d));
-    ON_SCOPE_EXIT(fsDirClose(&d));
-
-    s64 count;
-    R_TRY(m_fs->DirGetEntryCount(&d, &count));
-
-    // we won't run out of memory here (tm)
-    std::vector<FsDirectoryEntry> dir_entries(count);
-
-    R_TRY(m_fs->DirRead(&d, &count, dir_entries.size(), dir_entries.data()));
-
-    // size may of changed
-    dir_entries.resize(count);
-    m_entries.reserve(count);
-
     m_entries_index.clear();
     m_entries_index_hidden.clear();
     m_entries_index_search.clear();
+    m_entries_current = {};
+    m_selected_count = 0;
+    m_is_update_folder = false;
+    SetIndex(0);
+    m_menu->SetTitleSubHeading(m_path);
 
+    fs::Dir d;
+    R_TRY(m_fs->OpenDirectory(new_path, FsDirOpenMode_ReadDirs | FsDirOpenMode_ReadFiles, &d));
+
+    // we won't run out of memory here (tm)
+    std::vector<FsDirectoryEntry> dir_entries;
+    R_TRY(d.ReadAll(dir_entries));
+
+    const bool resolve_application_names = IsSd() && IsAtmosphereContentsPath(new_path);
+    if (resolve_application_names && !m_title_info_initialized) {
+        const auto rc = title::Init();
+        if (R_SUCCEEDED(rc)) {
+            m_title_info_initialized = true;
+        } else {
+            log_write("failed to initialize title info: 0x%08X\n", rc);
+        }
+    }
+
+    const auto count = dir_entries.size();
+    m_entries.reserve(count);
     m_entries_index.reserve(count);
     m_entries_index_hidden.reserve(count);
 
     u32 i = 0;
     for (const auto& e : dir_entries) {
-        m_entries_index_hidden.emplace_back(i);
-        if ('.' != e.name[0]) {
+        bool hidden = false;
+        if ('.' == e.name[0]) {
+            hidden = true;
+        }
+        // check if we have a filter.
+        else if (e.type == FsDirEntryType_File && !m_menu->m_filter.empty()) {
+            hidden = true;
+            if (const auto ext = std::strrchr(e.name, '.')) {
+                for (const auto& filter : m_menu->m_filter) {
+                    if (IsExtension(ext + 1, filter)) {
+                        hidden = false;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (!hidden) {
             m_entries_index.emplace_back(i);
         }
 
-        m_entries.emplace_back(e);
+        m_entries_index_hidden.emplace_back(i);
+        auto& entry = m_entries.emplace_back(e);
+        if (resolve_application_names && m_title_info_initialized && entry.IsDir() && ParseApplicationId(entry.name, entry.application_id)) {
+            title::PushAsync(entry.application_id);
+        }
         i++;
     }
 
-    m_entries.shrink_to_fit();
-    m_entries_index.shrink_to_fit();
-    m_entries_index_hidden.shrink_to_fit();
     Sort();
+    SetIndex(0);
 
     // quick check to see if this is an update folder
-    m_is_update_folder = R_SUCCEEDED(CheckIfUpdateFolder());
-
-    SetIndex(0);
+    // todo: only check this on click.
+    if (m_menu->m_options & FsOption_LoadAssoc) {
+        m_is_update_folder = R_SUCCEEDED(CheckIfUpdateFolder());
+    }
 
     // find previous entry
     if (is_walk_up && !m_previous_highlighted_file.empty()) {
@@ -938,172 +1094,12 @@ auto Menu::Scan(const fs::FsPath& new_path, bool is_walk_up) -> Result {
     R_SUCCEED();
 }
 
-auto Menu::FindFileAssocFor() -> std::vector<FileAssocEntry> {
-    // only support roms in correctly named folders, sorry!
-    const auto db_indexs = GetRomDatabaseFromPath(m_path);
-    const auto& entry = GetEntry();
-    const auto extension = entry.internal_extension.empty() ? entry.extension : entry.internal_extension;
-    if (extension.empty()) {
-        // log_write("failed to get extension for db: %s path: %s\n", database_entry.c_str(), m_path);
-        return {};
-    }
-
-    // log_write("got extension for db: %s path: %s\n", database_entry.c_str(), m_path);
-
-
-    std::vector<FileAssocEntry> out_entries;
-    if (!db_indexs.empty()) {
-        // if database isn't empty, then we are in a valid folder
-        // search for an entry that matches the db and ext
-        for (const auto& assoc : m_assoc_entries) {
-            for (const auto& assoc_db : assoc.database) {
-                // if (assoc_db == PATHS[db_idx].folder || assoc_db == PATHS[db_idx].database) {
-                for (auto db_idx : db_indexs) {
-                    if (PATHS[db_idx].IsDatabase(assoc_db)) {
-                        for (const auto& assoc_ext : assoc.ext) {
-                            if (assoc_ext == extension) {
-                                log_write("found ext: %s assoc_ext: %s assoc.ext: %s\n", assoc.path.s, assoc_ext.c_str(), extension.c_str());
-                                out_entries.emplace_back(assoc);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    } else {
-        // otherwise, if not in a valid folder, find an entry that doesn't
-        // use a database, ie, not a emulator.
-        // this is because media players and hbmenu can launch from anywhere
-        // and the extension is enough info to know what type of file it is.
-        // whereas with roms, a .iso can be used for multiple systems, so it needs
-        // to be in the correct folder, ie psx, to know what system that .iso is for.
-        for (const auto& assoc : m_assoc_entries) {
-            if (assoc.database.empty()) {
-                for (const auto& assoc_ext : assoc.ext) {
-                    if (assoc_ext == extension) {
-                        log_write("found ext: %s\n", assoc.path.s);
-                        out_entries.emplace_back(assoc);
-                    }
-                }
-            }
-        }
-    }
-
-    return out_entries;
-}
-
-void Menu::LoadAssocEntriesPath(const fs::FsPath& path) {
-    auto dir = opendir(path);
-    if (!dir) {
-        return;
-    }
-    ON_SCOPE_EXIT(closedir(dir));
-
-    while (auto d = readdir(dir)) {
-        if (d->d_name[0] == '.') {
-            continue;
-        }
-
-        if (d->d_type != DT_REG) {
-            continue;
-        }
-
-        const auto ext = std::strrchr(d->d_name, '.');
-        if (!ext || strcasecmp(ext, ".ini")) {
-            continue;
-        }
-
-        const auto full_path = GetNewPath(path, d->d_name);
-        FileAssocEntry assoc{};
-
-        ini_browse([](const mTCHAR *Section, const mTCHAR *Key, const mTCHAR *Value, void *UserData) {
-            auto assoc = static_cast<FileAssocEntry*>(UserData);
-            if (!strcmp(Key, "path")) {
-                assoc->path = Value;
-            } else if (!strcmp(Key, "supported_extensions")) {
-                for (int i = 0; Value[i]; i++) {
-                    for (int j = i; ; j++) {
-                        if (Value[j] == '|' || Value[j] == '\0') {
-                            assoc->ext.emplace_back(Value + i, j - i);
-                            i += j - i;
-                            break;
-                        }
-                    }
-                }
-            } else if (!strcmp(Key, "database")) {
-                for (int i = 0; Value[i]; i++) {
-                    for (int j = i; ; j++) {
-                        if (Value[j] == '|' || Value[j] == '\0') {
-                            assoc->database.emplace_back(Value + i, j - i);
-                            i += j - i;
-                            break;
-                        }
-                    }
-                }
-            }
-            return 1;
-        }, &assoc, full_path);
-
-        if (assoc.ext.empty()) {
-            continue;
-        }
-
-        assoc.name.assign(d->d_name, ext - d->d_name);
-
-        // if path isn't empty, check if the file exists
-        bool file_exists{};
-        if (!assoc.path.empty()) {
-            file_exists = m_fs->FileExists(assoc.path);
-        } else {
-            const auto nro_name = assoc.name + ".nro";
-            for (const auto& nro : m_nro_entries) {
-                const auto len = std::strlen(nro.path);
-                if (len < nro_name.length()) {
-                    continue;
-                }
-                if (!strcasecmp(nro.path + len - nro_name.length(), nro_name.c_str())) {
-                    assoc.path = nro.path;
-                    file_exists = true;
-                    break;
-                }
-            }
-        }
-
-        // after all of that, the file doesn't exist :(
-        if (!file_exists) {
-            // log_write("removing: %s\n", assoc.name.c_str());
-            continue;
-        }
-
-        // log_write("\tpath: %s\n", assoc.path.s);
-        // log_write("\tname: %s\n", assoc.name.c_str());
-        // for (const auto& ext : assoc.ext) {
-        //     log_write("\t\text: %s\n", ext.c_str());
-        // }
-        // for (const auto& db : assoc.database) {
-        //     log_write("\t\tdb: %s\n", db.c_str());
-        // }
-
-        m_assoc_entries.emplace_back(assoc);
-    }
-}
-
-void Menu::LoadAssocEntries() {
-    // load from romfs first
-    if (R_SUCCEEDED(romfsInit())) {
-        LoadAssocEntriesPath("romfs:/assoc/");
-        romfsExit();
-    }
-    // then load custom entries
-    LoadAssocEntriesPath("/config/sphaira/assoc/");
-}
-
-void Menu::Sort() {
+void FsView::Sort() {
     // returns true if lhs should be before rhs
-    const auto sort = m_sort.Get();
-    const auto order = m_order.Get();
-    const auto folders_first = m_folders_first.Get();
-    const auto hidden_last = m_hidden_last.Get();
+    const auto sort = m_menu->m_sort.Get();
+    const auto order = m_menu->m_order.Get();
+    const auto folders_first = m_menu->m_folders_first.Get();
+    const auto hidden_last = m_menu->m_hidden_last.Get();
 
     const auto sorter = [this, sort, order, folders_first, hidden_last](u32 _lhs, u32 _rhs) -> bool {
         const auto& lhs = m_entries[_lhs];
@@ -1147,7 +1143,7 @@ void Menu::Sort() {
         std::unreachable();
     };
 
-    if (m_show_hidden.Get()) {
+    if (m_menu->m_show_hidden.Get()) {
         m_entries_current = m_entries_index_hidden;
     } else {
         m_entries_current = m_entries_index;
@@ -1156,20 +1152,24 @@ void Menu::Sort() {
     std::sort(m_entries_current.begin(), m_entries_current.end(), sorter);
 }
 
-void Menu::SortAndFindLastFile() {
+void FsView::SortAndFindLastFile(bool scan) {
     std::optional<LastFile> last_file;
     if (!m_path.empty() && !m_entries_current.empty()) {
         last_file = LastFile(GetEntry().name, m_index, m_list->GetYoff(), m_entries_current.size());
     }
 
-    Sort();
+    if (scan) {
+        Scan(m_path);
+    } else {
+        Sort();
+    }
 
     if (last_file.has_value()) {
         SetIndexFromLastFile(*last_file);
     }
 }
 
-void Menu::SetIndexFromLastFile(const LastFile& last_file) {
+void FsView::SetIndexFromLastFile(const LastFile& last_file) {
     SetIndex(0);
 
     s64 index = -1;
@@ -1197,119 +1197,67 @@ void Menu::SetIndexFromLastFile(const LastFile& last_file) {
     }
 }
 
-void Menu::UpdateSubheading() {
-    const auto index = m_entries_current.empty() ? 0 : m_index + 1;
-    this->SetSubHeading(std::to_string(index) + " / " + std::to_string(m_entries_current.size()));
-}
-
-void Menu::OnDeleteCallback() {
+void FsView::OnDeleteCallback() {
     bool use_progress_box{true};
 
     // check if we only have 1 file / folder
-    if (m_selected_files.size() == 1) {
-        const auto& entry = m_selected_files[0];
-        const auto full_path = GetNewPath(m_selected_path, entry.name);
+    if (m_menu->m_selected.m_files.size() == 1) {
+        const auto& entry = m_menu->m_selected.m_files[0];
+        const auto full_path = GetNewPath(m_menu->m_selected.m_path, entry.name);
 
         if (entry.IsDir()) {
-            s64 count{};
-            m_fs->DirGetEntryCount(full_path, FsDirOpenMode_ReadDirs | FsDirOpenMode_ReadFiles | FsDirOpenMode_NoFileSize, &count);
-            if (!count) {
-                m_fs->DeleteDirectory(full_path);
+            bool empty{};
+            m_fs->IsDirEmpty(full_path, &empty);
+            if (empty) {
+                if (auto rc = m_fs->DeleteDirectory(full_path); R_FAILED(rc)) {
+                    App::PushErrorBox(rc, "Failed to delete directory"_i18n);
+                }
                 use_progress_box = false;
             }
         } else {
-            m_fs->DeleteFile(full_path);
+            if (auto rc = m_fs->DeleteFile(full_path); R_FAILED(rc)) {
+                App::PushErrorBox(rc, "Failed to delete file"_i18n);
+            }
             use_progress_box = false;
         }
     }
 
     if (!use_progress_box) {
-        ResetSelection();
-        Scan(m_path);
+        m_menu->RefreshViews();
         log_write("did delete\n");
     } else {
-        App::Push(std::make_shared<ProgressBox>("Deleting"_i18n, [this](auto pbox){
+        App::Push<ProgressBox>(0, "Deleting"_i18n, "", [this](auto pbox) -> Result {
             FsDirCollections collections;
+            auto& selected = m_menu->m_selected;
+            auto src_fs = selected.m_view->GetFs();
 
             // build list of dirs / files
-            for (const auto&p : m_selected_files) {
+            for (const auto&p : selected.m_files) {
                 pbox->Yield();
-                if (pbox->ShouldExit()) {
-                    return false;
-                }
+                R_TRY(pbox->ShouldExitResult());
 
-                const auto full_path = GetNewPath(m_selected_path, p.name);
+                const auto full_path = GetNewPath(selected.m_path, p.name);
                 if (p.IsDir()) {
-                    pbox->NewTransfer("Scanning "_i18n + full_path);
-                    if (R_FAILED(get_collections(full_path, p.name, collections))) {
-                        log_write("failed to get dir collection: %s\n", full_path.s);
-                        return false;
-                    }
+                    pbox->NewTransfer(i18n::Reorder("Scanning ", full_path));
+                    R_TRY(get_collections(src_fs, full_path, p.name, collections));
                 }
             }
 
-            // delete everything in collections, reversed
-            for (const auto& c : std::views::reverse(collections)) {
-                const auto delete_func = [&](auto& array) {
-                    for (const auto& p : array) {
-                        pbox->Yield();
-                        if (pbox->ShouldExit()) {
-                            return false;
-                        }
+            return DeleteAllCollectionsWithSelected(pbox, src_fs, selected, collections);
+        }, [this](Result rc){
+            App::PushErrorBox(rc, "Failed to, TODO: add message here"_i18n);
 
-                        const auto full_path = GetNewPath(c.path, p.name);
-                        pbox->NewTransfer("Deleting "_i18n + full_path);
-                        if (p.type == FsDirEntryType_Dir) {
-                            log_write("deleting dir: %s\n", full_path.s);
-                            m_fs->DeleteDirectory(full_path);
-                        } else {
-                            log_write("deleting file: %s\n", full_path.s);
-                            m_fs->DeleteFile(full_path);
-                        }
-                    }
-                    return true;
-                };
-
-                if (!delete_func(c.files)) {
-                    return false;
-                }
-                if (!delete_func(c.dirs)) {
-                    return false;
-                }
-            }
-
-            for (const auto& p : m_selected_files) {
-                pbox->Yield();
-                if (pbox->ShouldExit()) {
-                    return false;
-                }
-
-                const auto full_path = GetNewPath(m_selected_path, p.name);
-                pbox->NewTransfer("Deleting "_i18n + full_path);
-
-                if (p.IsDir()) {
-                    log_write("deleting dir: %s\n", full_path.s);
-                    m_fs->DeleteDirectory(full_path);
-                } else {
-                    log_write("deleting file: %s\n", full_path.s);
-                    m_fs->DeleteFile(full_path);
-                }
-            }
-
-            return true;
-        }, [this](bool success){
-            ResetSelection();
-            Scan(m_path);
+            m_menu->RefreshViews();
             log_write("did delete\n");
-        }, 2));
+        });
     }
 }
 
-void Menu::OnPasteCallback() {
+void FsView::OnPasteCallback() {
     // check if we only have 1 file / folder and is cut (rename)
-    if (m_selected_files.size() == 1 && m_selected_type == SelectedType::Cut) {
-        const auto& entry = m_selected_files[0];
-        const auto full_path = GetNewPath(m_selected_path, entry.name);
+    if (m_menu->m_selected.SameFs(this) && m_menu->m_selected.m_files.size() == 1 && m_menu->m_selected.m_type == SelectedType::Cut) {
+        const auto& entry = m_menu->m_selected.m_files[0];
+        const auto full_path = GetNewPath(m_menu->m_selected.m_path, entry.name);
 
         if (entry.IsDir()) {
             m_fs->RenameDirectory(full_path, GetNewPath(entry));
@@ -1317,23 +1265,23 @@ void Menu::OnPasteCallback() {
             m_fs->RenameFile(full_path, GetNewPath(entry));
         }
 
-        ResetSelection();
-        Scan(m_path);
-        log_write("did paste\n");
+        m_menu->RefreshViews();
     } else {
-        App::Push(std::make_shared<ProgressBox>("Pasting"_i18n, [this](auto pbox){
+        App::Push<ProgressBox>(0, "Pasting"_i18n, "", [this](auto pbox) -> Result {
+            auto& selected = m_menu->m_selected;
+            auto src_fs = selected.m_view->GetFs();
+            const auto is_same_fs = selected.SameFs(this);
 
-            if (m_selected_type == SelectedType::Cut) {
-                for (const auto& p : m_selected_files) {
+            if (selected.SameFs(this) && selected.m_type == SelectedType::Cut) {
+                for (const auto& p : selected.m_files) {
                     pbox->Yield();
-                    if (pbox->ShouldExit()) {
-                        return false;
-                    }
+                    R_TRY(pbox->ShouldExitResult());
 
-                    const auto src_path = GetNewPath(m_selected_path, p.name);
+                    const auto src_path = GetNewPath(selected.m_path, p.name);
                     const auto dst_path = GetNewPath(m_path, p.name);
 
-                    pbox->NewTransfer("Pasting "_i18n + src_path);
+                    pbox->SetTitle(p.name);
+                    pbox->NewTransfer(i18n::Reorder("Pasting ", src_path));
 
                     if (p.IsDir()) {
                         m_fs->RenameDirectory(src_path, dst_path);
@@ -1344,38 +1292,51 @@ void Menu::OnPasteCallback() {
             } else {
                 FsDirCollections collections;
 
-                // build list of dirs / files
-                for (const auto&p : m_selected_files) {
-                    pbox->Yield();
-                    if (pbox->ShouldExit()) {
-                        return false;
+                const auto on_paste_file = [&](auto& src_path, auto& dst_path) -> Result {
+                    if (selected.m_type == SelectedType::Cut) {
+                        // update timestamp if possible.
+                        if (!m_fs->IsNative()) {
+                            FsTimeStampRaw ts;
+                            if (R_SUCCEEDED(src_fs->GetFileTimeStampRaw(src_path, &ts))) {
+                                m_fs->SetTimestamp(dst_path, &ts);
+                            }
+                        }
+
+                        // delete src file. folders are removed after.
+                        R_TRY(src_fs->DeleteFile(src_path));
                     }
 
-                    const auto full_path = GetNewPath(m_selected_path, p.name);
+                    R_SUCCEED();
+                };
+
+                // build list of dirs / files
+                for (const auto&p : selected.m_files) {
+                    pbox->Yield();
+                    R_TRY(pbox->ShouldExitResult());
+
+                    const auto full_path = GetNewPath(selected.m_path, p.name);
                     if (p.IsDir()) {
-                        pbox->NewTransfer("Scanning "_i18n + full_path);
-                        if (R_FAILED(get_collections(full_path, p.name, collections))) {
-                            log_write("failed to get dir collection: %s\n", full_path.s);
-                            return false;
-                        }
+                        pbox->NewTransfer(i18n::Reorder("Scanning ", full_path));
+                        R_TRY(get_collections(src_fs, full_path, p.name, collections));
                     }
                 }
 
-                for (const auto& p : m_selected_files) {
+                for (const auto& p : selected.m_files) {
                     pbox->Yield();
-                    if (pbox->ShouldExit()) {
-                        return false;
-                    }
+                    R_TRY(pbox->ShouldExitResult());
 
-                    const auto src_path = GetNewPath(m_selected_path, p.name);
+                    const auto src_path = GetNewPath(selected.m_path, p.name);
                     const auto dst_path = GetNewPath(p);
 
                     if (p.IsDir()) {
-                        pbox->NewTransfer("Creating "_i18n + dst_path);
+                        pbox->SetTitle(p.name);
+                        pbox->NewTransfer(i18n::Reorder("Creating ", dst_path));
                         m_fs->CreateDirectory(dst_path);
                     } else {
-                        pbox->NewTransfer("Copying "_i18n + src_path);
-                        R_TRY_RESULT(pbox->CopyFile(src_path, dst_path), false);
+                        pbox->SetTitle(p.name);
+                        pbox->NewTransfer(i18n::Reorder("Copying ", src_path));
+                        R_TRY(pbox->CopyFile(src_fs, m_fs.get(), src_path, dst_path, is_same_fs));
+                        R_TRY(on_paste_file(src_path, dst_path));
                     }
                 }
 
@@ -1385,49 +1346,58 @@ void Menu::OnPasteCallback() {
 
                     for (const auto& p : c.dirs) {
                         pbox->Yield();
-                        if (pbox->ShouldExit()) {
-                            return false;
-                        }
+                        R_TRY(pbox->ShouldExitResult());
 
-                        const auto src_path = GetNewPath(c.path, p.name);
+                        // const auto src_path = GetNewPath(c.path, p.name);
                         const auto dst_path = GetNewPath(base_dst_path, p.name);
 
-                        log_write("creating: %s to %s\n", src_path.s, dst_path.s);
-                        pbox->NewTransfer("Creating "_i18n + dst_path);
+                        pbox->SetTitle(p.name);
+                        pbox->NewTransfer(i18n::Reorder("Creating ", dst_path));
                         m_fs->CreateDirectory(dst_path);
                     }
 
                     for (const auto& p : c.files) {
                         pbox->Yield();
-                        if (pbox->ShouldExit()) {
-                            return false;
-                        }
+                        R_TRY(pbox->ShouldExitResult());
 
                         const auto src_path = GetNewPath(c.path, p.name);
                         const auto dst_path = GetNewPath(base_dst_path, p.name);
 
-                        pbox->NewTransfer("Copying "_i18n + src_path);
-                        log_write("copying: %s to %s\n", src_path.s, dst_path.s);
-                        R_TRY_RESULT(pbox->CopyFile(src_path, dst_path), false);
+                        pbox->SetTitle(p.name);
+                        pbox->NewTransfer(i18n::Reorder("Copying ", src_path));
+                        R_TRY(pbox->CopyFile(src_fs, m_fs.get(), src_path, dst_path, is_same_fs));
+                        R_TRY(on_paste_file(src_path, dst_path));
                     }
+                }
+
+                // moving accross fs is not possible, thus files have to be copied.
+                // this leaves the files on the src_fs.
+                // the files are deleted one by one after a successfull copy (see above)
+                // however this leaves the folders.
+                // the folders cannot be deleted until the end as they have to be removed in
+                // reverse order so that the folder can be deleted (it must be empty).
+                if (selected.m_type == SelectedType::Cut) {
+                    R_TRY(DeleteAllCollectionsWithSelected(pbox, src_fs, selected, collections, FsDirOpenMode_ReadDirs));
                 }
             }
 
-            return true;
-        }, [this](bool success){
-            ResetSelection();
-            Scan(m_path);
+            R_SUCCEED();
+        }, [this](Result rc){
+            App::PushErrorBox(rc, "Failed to, TODO: add message here"_i18n);
+
+            m_menu->RefreshViews();
             log_write("did paste\n");
-        }, 2));
+        });
     }
 }
 
-void Menu::OnRenameCallback() {
+void FsView::OnRenameCallback() {
 
 }
 
-auto Menu::CheckIfUpdateFolder() -> Result {
-    R_UNLESS(m_fs_type == FsType::Sd, FsError_InvalidMountName);
+auto FsView::CheckIfUpdateFolder() -> Result {
+    R_UNLESS(IsSd(), Result_FileBrowserDirNotDaybreak);
+    R_UNLESS(m_fs->IsNative(), Result_FileBrowserDirNotDaybreak);
 
     // check if we have already tried to find daybreak
     if (m_daybreak_path.has_value() && m_daybreak_path.value().empty()) {
@@ -1438,7 +1408,7 @@ auto Menu::CheckIfUpdateFolder() -> Result {
     if (!m_daybreak_path.has_value()) {
         auto daybreak_path = DAYBREAK_PATH;
         if (!m_fs->FileExists(DAYBREAK_PATH)) {
-            if (auto e = nro_find(m_nro_entries, "Daybreak", "Atmosphere-NX", {}); e.has_value()) {
+            if (auto e = nro_find(homebrew::GetNroEntries(), "Daybreak", "Atmosphere-NX", {}); e.has_value()) {
                 daybreak_path = e.value().path;
             } else {
                 log_write("failed to find daybreak\n");
@@ -1450,42 +1420,29 @@ auto Menu::CheckIfUpdateFolder() -> Result {
         log_write("found daybreak in: %s\n", m_daybreak_path.value().s);
     }
 
-    FsDir d;
-    R_TRY(m_fs->OpenDirectory(m_path, FsDirOpenMode_ReadDirs, &d));
-    ON_SCOPE_EXIT(m_fs->DirClose(&d));
-
-    s64 count;
-    R_TRY(m_fs->DirGetEntryCount(&d, &count));
-
-    // check that we are at the bottom level
-    R_UNLESS(count == 0, 0x1);
     // check that we have enough ncas and not too many
-    R_UNLESS(m_entries.size() > 150 && m_entries.size() < 300, 0x1);
+    R_UNLESS(m_entries.size() > 150 && m_entries.size() < 300, Result_FileBrowserDirNotDaybreak);
 
     // check that all entries end in .nca
-    const auto nca_ext = std::string_view{".nca"};
     for (auto& e : m_entries) {
+        // check that we are at the bottom level
+        R_UNLESS(e.type == FsDirEntryType_File, Result_FileBrowserDirNotDaybreak);
+
         const auto ext = std::strrchr(e.name, '.');
-        R_UNLESS(ext && ext == nca_ext, 0x1);
+        R_UNLESS(ext && IsSamePath(ext, ".nca"), Result_FileBrowserDirNotDaybreak);
     }
 
     R_SUCCEED();
 }
 
-auto Menu::get_collection(const fs::FsPath& path, const fs::FsPath& parent_name, FsDirCollection& out, bool inc_file, bool inc_dir, bool inc_size) -> Result {
+auto FsView::get_collection(fs::Fs* fs, const fs::FsPath& path, const fs::FsPath& parent_name, FsDirCollection& out, bool inc_file, bool inc_dir, bool inc_size) -> Result {
     out.path = path;
     out.parent_name = parent_name;
 
-    const auto fetch = [this, &path](std::vector<FsDirectoryEntry>& out, u32 flags) -> Result {
-        FsDir d;
-        R_TRY(m_fs->OpenDirectory(path, flags, &d));
-        ON_SCOPE_EXIT(m_fs->DirClose(&d));
-
-        s64 count;
-        R_TRY(m_fs->DirGetEntryCount(&d, &count));
-
-        out.resize(count);
-        return m_fs->DirRead(&d, &count, out.size(), out.data());
+    const auto fetch = [fs, &path](std::vector<FsDirectoryEntry>& out, u32 flags) -> Result {
+        fs::Dir d;
+        R_TRY(fs->OpenDirectory(path, flags, &d));
+        return d.ReadAll(out);
     };
 
     if (inc_file) {
@@ -1503,28 +1460,91 @@ auto Menu::get_collection(const fs::FsPath& path, const fs::FsPath& parent_name,
     R_SUCCEED();
 }
 
-auto Menu::get_collections(const fs::FsPath& path, const fs::FsPath& parent_name, FsDirCollections& out) -> Result {
+auto FsView::get_collections(fs::Fs* fs, const fs::FsPath& path, const fs::FsPath& parent_name, FsDirCollections& out, bool inc_size) -> Result {
     // get a list of all the files / dirs
     FsDirCollection collection;
-    R_TRY(get_collection(path, parent_name, collection, true, true, false));
+    R_TRY(get_collection(fs, path, parent_name, collection, true, true, inc_size));
     log_write("got collection: %s parent_name: %s files: %zu dirs: %zu\n", path.s, parent_name.s, collection.files.size(), collection.dirs.size());
     out.emplace_back(collection);
 
     // for (size_t i = 0; i < collection.dirs.size(); i++) {
     for (const auto&p : collection.dirs) {
         // use heap as to not explode the stack
-        const auto new_path = std::make_unique<fs::FsPath>(Menu::GetNewPath(path, p.name));
-        const auto new_parent_name = std::make_unique<fs::FsPath>(Menu::GetNewPath(parent_name, p.name));
+        const auto new_path = std::make_unique<fs::FsPath>(FsView::GetNewPath(path, p.name));
+        const auto new_parent_name = std::make_unique<fs::FsPath>(FsView::GetNewPath(parent_name, p.name));
         log_write("trying to get nested collection: %s parent_name: %s\n", new_path->s, new_parent_name->s);
-        R_TRY(get_collections(*new_path, *new_parent_name, out));
+        R_TRY(get_collections(fs, *new_path, *new_parent_name, out, inc_size));
     }
 
     R_SUCCEED();
 }
 
-void Menu::SetFs(const fs::FsPath& new_path, u32 _new_type) {
-    const auto new_type = static_cast<FsType>(_new_type);
-    if (m_fs && new_type == m_fs_type) {
+auto FsView::get_collection(const fs::FsPath& path, const fs::FsPath& parent_name, FsDirCollection& out, bool inc_file, bool inc_dir, bool inc_size) -> Result {
+    return get_collection(m_fs.get(), path, parent_name, out, inc_file, inc_dir, inc_size);
+}
+
+auto FsView::get_collections(const fs::FsPath& path, const fs::FsPath& parent_name, FsDirCollections& out, bool inc_size) -> Result {
+    return get_collections(m_fs.get(), path, parent_name, out, inc_size);
+}
+
+Result FsView::DeleteAllCollections(ProgressBox* pbox, fs::Fs* fs, const FsDirCollections& collections, u32 mode) {
+    // delete everything in collections, reversed
+    for (const auto& c : std::views::reverse(collections)) {
+        const auto delete_func = [&](auto& array) -> Result {
+            for (const auto& p : array) {
+                pbox->Yield();
+                R_TRY(pbox->ShouldExitResult());
+
+                const auto full_path = FsView::GetNewPath(c.path, p.name);
+                pbox->SetTitle(p.name);
+                pbox->NewTransfer(i18n::Reorder("Deleting ", full_path.toString()));
+                if ((mode & FsDirOpenMode_ReadDirs) && p.type == FsDirEntryType_Dir) {
+                    log_write("deleting dir: %s\n", full_path.s);
+                    R_TRY(fs->DeleteDirectory(full_path));
+                    svcSleepThread(1e+5);
+                } else if ((mode & FsDirOpenMode_ReadFiles) && p.type == FsDirEntryType_File) {
+                    log_write("deleting file: %s\n", full_path.s);
+                    R_TRY(fs->DeleteFile(full_path));
+                    svcSleepThread(1e+5);
+                }
+            }
+
+            R_SUCCEED();
+        };
+
+        R_TRY(delete_func(c.files));
+        R_TRY(delete_func(c.dirs));
+    }
+
+    R_SUCCEED();
+}
+
+static Result DeleteAllCollectionsWithSelected(ProgressBox* pbox, fs::Fs* fs, const SelectedStash& selected, const FsDirCollections& collections, u32 mode = FsDirOpenMode_ReadDirs|FsDirOpenMode_ReadFiles) {
+    R_TRY(FsView::DeleteAllCollections(pbox, fs, collections, mode));
+
+    for (const auto& p : selected.m_files) {
+        pbox->Yield();
+        R_TRY(pbox->ShouldExitResult());
+
+        const auto full_path = FsView::GetNewPath(selected.m_path, p.name);
+        pbox->SetTitle(p.name);
+        pbox->NewTransfer(i18n::Reorder("Deleting ", full_path.toString()));
+
+        if ((mode & FsDirOpenMode_ReadDirs) && p.type == FsDirEntryType_Dir) {
+            log_write("deleting dir: %s\n", full_path.s);
+            R_TRY(fs->DeleteDirectory(full_path));
+        } else if ((mode & FsDirOpenMode_ReadFiles) && p.type == FsDirEntryType_File) {
+            log_write("deleting file: %s\n", full_path.s);
+            R_TRY(fs->DeleteFile(full_path));
+        }
+    }
+
+    R_SUCCEED();
+}
+
+void FsView::SetFs(const std::shared_ptr<fs::Fs>& fs, const fs::FsPath& new_path, const FsEntry& new_entry) {
+    if (m_fs && m_fs_entry.root == new_entry.root && m_fs_entry.type == new_entry.type) {
+        log_write("same fs, ignoring\n");
         return;
     }
 
@@ -1536,41 +1556,778 @@ void Menu::SetFs(const fs::FsPath& new_path, u32 _new_type) {
     m_entries_index_search.clear();
     m_entries_current = {};
     m_previous_highlighted_file.clear();
-    m_selected_path.clear();
+    m_menu->m_selected.Reset();
     m_selected_count = 0;
-    m_selected_type = SelectedType::None;
-
-    switch (new_type) {
-        default: case FsType::Sd:
-            m_fs = std::make_unique<fs::FsNativeSd>(m_ignore_read_only.Get());
-            m_fs_type = FsType::Sd;
-            log_write("doing fs: %u\n", _new_type);
-            break;
-        case FsType::ImageNand:
-            m_fs = std::make_unique<fs::FsNativeImage>(FsImageDirectoryId_Nand);
-            m_fs_type = FsType::ImageNand;
-            log_write("doing image nand\n");
-            break;
-        case FsType::ImageSd:
-            m_fs = std::make_unique<fs::FsNativeImage>(FsImageDirectoryId_Sd);
-            m_fs_type = FsType::ImageSd;
-            log_write("doing image sd\n");
-            break;
-    }
+    m_fs_entry = new_entry;
+    m_fs = fs;
 
     if (HasFocus()) {
         if (m_path.empty()) {
-            Scan("/");
+            Scan(m_fs->Root());
         } else {
             Scan(m_path);
         }
     }
 }
 
-} // namespace sphaira::ui::menu::filebrowser
+void FsView::DisplayHash(hash::Type type) {
+    // hack because we cannot share output between threaded calls...
+    static std::string hash_out;
+    hash_out.clear();
 
-// options
-// Cancel
-// Skip
-// Rename
-// Overwrite
+    App::Push<ProgressBox>(0, "Hashing"_i18n, GetEntry().name, [this, type](auto pbox) -> Result {
+        const auto full_path = GetNewPathCurrent();
+        pbox->NewTransfer(full_path);
+        R_TRY(hash::Hash(pbox, type, m_fs.get(), full_path, hash_out));
+
+        R_SUCCEED();
+    }, [this, type](Result rc){
+        App::PushErrorBox(rc, "Failed to hash file..."_i18n);
+
+        if (R_SUCCEEDED(rc)) {
+            char buf[0x100];
+            // std::snprintf(buf, sizeof(buf), "%s\n%s\n%s", hash::GetTypeStr(type), hash_out.c_str(), GetEntry().GetName());
+            std::snprintf(buf, sizeof(buf), "%s\n%s", hash::GetTypeStr(type), hash_out.c_str());
+            App::Push<OptionBox>(buf, "OK"_i18n);
+        }
+    });
+}
+
+void FsView::DisplayOptions() {
+    auto options = std::make_unique<Sidebar>("File Options"_i18n, Sidebar::Side::RIGHT);
+    ON_SCOPE_EXIT(App::Push(std::move(options)));
+
+    SidebarEntryArray::Items mount_items;
+    std::vector<FsEntry> fs_entries;
+
+    for (const auto& e: FS_ENTRIES) {
+        fs_entries.emplace_back(e);
+        mount_items.push_back(i18n::get(e.name));
+    }
+
+    if (m_menu->m_custom_fs) {
+        fs_entries.emplace_back(m_menu->m_custom_fs_entry);
+        mount_items.push_back(m_menu->m_custom_fs_entry.name);
+    }
+
+    const auto stdio_locations = location::GetStdio(false);
+    for (const auto& e: stdio_locations) {
+        if (e.fs_hidden) {
+            continue;
+        }
+
+        fs_entries.emplace_back(e.name, e.mount, FsType::Stdio, e.flags);
+        mount_items.push_back(e.name);
+    }
+
+    options->Add<SidebarEntryArray>("Mount"_i18n, mount_items, [this, fs_entries](s64& index_out){
+        App::PopToMenu();
+        SetFs(m_menu->CreateFs(fs_entries[index_out]), fs_entries[index_out].root, fs_entries[index_out]);
+    }, i18n::get(m_fs_entry.name));
+
+    options->Add<SidebarEntryCallback>("Sort By"_i18n, [this](){
+        auto options = std::make_unique<Sidebar>("Sort Options"_i18n, Sidebar::Side::RIGHT);
+        ON_SCOPE_EXIT(App::Push(std::move(options)));
+
+        SidebarEntryArray::Items sort_items;
+        sort_items.push_back("Size"_i18n);
+        sort_items.push_back("Alphabetical"_i18n);
+
+        SidebarEntryArray::Items order_items;
+        order_items.push_back("Descending"_i18n);
+        order_items.push_back("Ascending"_i18n);
+
+        options->Add<SidebarEntryArray>("Sort"_i18n, sort_items, [this](s64& index_out){
+            m_menu->m_sort.Set(index_out);
+            SortAndFindLastFile();
+        }, m_menu->m_sort.Get());
+
+        options->Add<SidebarEntryArray>("Order"_i18n, order_items, [this](s64& index_out){
+            m_menu->m_order.Set(index_out);
+            SortAndFindLastFile();
+        }, m_menu->m_order.Get());
+
+        options->Add<SidebarEntryBool>("Show Hidden"_i18n, m_menu->m_show_hidden.Get(), [this](bool& v_out){
+            m_menu->m_show_hidden.Set(v_out);
+            SortAndFindLastFile();
+        });
+
+        options->Add<SidebarEntryBool>("Folders First"_i18n, m_menu->m_folders_first.Get(), [this](bool& v_out){
+            m_menu->m_folders_first.Set(v_out);
+            SortAndFindLastFile();
+        });
+
+        options->Add<SidebarEntryBool>("Hidden Last"_i18n, m_menu->m_hidden_last.Get(), [this](bool& v_out){
+            m_menu->m_hidden_last.Set(v_out);
+            SortAndFindLastFile();
+        });
+    });
+
+    if (m_entries_current.size()) {
+        if (!m_fs_entry.IsReadOnly()) {
+            options->Add<SidebarEntryCallback>("Cut"_i18n, [this](){
+                m_menu->AddSelectedEntries(SelectedType::Cut);
+            }, true);
+        }
+
+        options->Add<SidebarEntryCallback>("Copy"_i18n, [this](){
+            m_menu->AddSelectedEntries(SelectedType::Copy);
+        }, true);
+    }
+
+    if (!m_menu->m_selected.Empty() && !m_fs_entry.IsReadOnly() && (m_menu->m_selected.Type() == SelectedType::Cut || m_menu->m_selected.Type() == SelectedType::Copy)) {
+        options->Add<SidebarEntryCallback>("Paste"_i18n, [this](){
+            const std::string buf = "Paste file(s)?"_i18n;
+            App::Push<OptionBox>(
+                buf, "No"_i18n, "Yes"_i18n, 0, [this](auto op_index){
+                if (op_index && *op_index) {
+                    App::PopToMenu();
+                    OnPasteCallback();
+                }
+            });
+        });
+    }
+
+    // can't rename more than 1 file
+    if (m_entries_current.size() && !m_selected_count && !m_fs_entry.IsReadOnly()) {
+        options->Add<SidebarEntryCallback>("Rename"_i18n, [this](){
+            std::string out;
+            const auto& entry = GetEntry();
+            const auto name = entry.GetName();
+            const auto header = "Set new name"_i18n;
+            if (R_SUCCEEDED(swkbd::ShowText(out, header.c_str(), header.c_str(), name.c_str())) && !out.empty() && out != name) {
+                App::PopToMenu();
+
+                const auto src_path = GetNewPath(entry);
+                const auto dst_path = GetNewPath(m_path, out);
+
+                Result rc;
+                if (entry.IsFile()) {
+                    rc = m_fs->RenameFile(src_path, dst_path);
+                } else {
+                    rc = m_fs->RenameDirectory(src_path, dst_path);
+                }
+
+                if (R_SUCCEEDED(rc)) {
+                    Scan(m_path);
+                } else {
+                    const auto msg = std::string("Failed to rename file: ") + entry.name;
+                    App::PushErrorBox(rc, msg);
+                }
+            }
+        });
+    }
+
+    if (m_entries_current.size() && !m_fs_entry.IsReadOnly()) {
+        options->Add<SidebarEntryCallback>("Delete"_i18n, [this](){
+            m_menu->AddSelectedEntries(SelectedType::Delete);
+
+            log_write("clicked on delete\n");
+            App::Push<OptionBox>(
+                "Delete Selected files?"_i18n, "No"_i18n, "Yes"_i18n, 0, [this](auto op_index){
+                    if (op_index && *op_index) {
+                        App::PopToMenu();
+                        OnDeleteCallback();
+                    }
+                }
+            );
+            log_write("pushed delete\n");
+        });
+    }
+
+    // returns true if all entries match the ext array.
+    const auto check_all_ext = [this](const auto& exts){
+        const auto entries = GetSelectedEntries();
+        for (auto&e : entries) {
+            if (!IsExtension(e.GetExtension(), exts)) {
+                log_write("not ext: %s\n", e.GetExtension().c_str());
+                return false;
+            }
+        }
+        return true;
+    };
+
+    if (m_menu->CanInstall()) {
+        if (m_entries_current.size()) {
+            if (check_all_ext(INSTALL_EXTENSIONS)) {
+                auto entry = options->Add<SidebarEntryCallback>("Install"_i18n, [this](){
+                    InstallFiles();
+                });
+                entry->Depends(App::GetInstallEnable, i18n::get(App::INSTALL_DEPENDS_STR), App::ShowEnableInstallPrompt);
+            }
+        }
+
+        if (IsSd() && m_entries_current.size() && !m_selected_count) {
+            if (GetEntry().IsFile() && (IsSamePath(GetEntry().GetExtension(), "nro") || !m_menu->FindFileAssocFor().empty())) {
+                auto entry = options->Add<SidebarEntryCallback>("Install Forwarder"_i18n, [this](){;
+                    InstallForwarder();
+                });
+                entry->Depends(App::GetInstallEnable, i18n::get(App::INSTALL_DEPENDS_STR), App::ShowEnableInstallPrompt);
+            }
+        }
+    }
+
+    if (m_entries_current.size()) {
+        if (check_all_ext(ZIP_EXTENSIONS) && !m_fs_entry.IsReadOnly()) {
+            options->Add<SidebarEntryCallback>("Extract zip"_i18n, [this](){
+                auto options = std::make_unique<Sidebar>("Extract Options"_i18n, Sidebar::Side::RIGHT);
+                ON_SCOPE_EXIT(App::Push(std::move(options)));
+
+                options->Add<SidebarEntryCallback>("Extract here"_i18n, [this](){
+                    UnzipFiles("");
+                });
+
+                options->Add<SidebarEntryCallback>("Extract to root"_i18n, [this](){
+                    App::Push<OptionBox>("Are you sure you want to extract to root?"_i18n,
+                        "No"_i18n, "Yes"_i18n, 0, [this](auto op_index){
+                        if (op_index && *op_index) {
+                            UnzipFiles(m_fs->Root());
+                        }
+                    });
+                });
+
+                options->Add<SidebarEntryCallback>("Extract to..."_i18n, [this](){
+                    std::string out;
+                    if (R_SUCCEEDED(swkbd::ShowText(out, "Extract path", "Enter the path to the folder to extract into"_i18n.c_str(), fs::AppendPath(m_path, ""))) && !out.empty()) {
+                        UnzipFiles(out);
+                    }
+                });
+            });
+        }
+
+        if ((!check_all_ext(ZIP_EXTENSIONS) || m_selected_count) && !m_fs_entry.IsReadOnly()) {
+            options->Add<SidebarEntryCallback>("Compress to zip"_i18n, [this](){
+                auto options = std::make_unique<Sidebar>("Compress Options"_i18n, Sidebar::Side::RIGHT);
+                ON_SCOPE_EXIT(App::Push(std::move(options)));
+
+                options->Add<SidebarEntryCallback>("Compress"_i18n, [this](){
+                    ZipFiles("");
+                });
+
+                options->Add<SidebarEntryCallback>("Compress to..."_i18n, [this](){
+                    std::string out;
+                    if (R_SUCCEEDED(swkbd::ShowText(out, "Compress path", "Enter the path to the folder to compress into"_i18n.c_str(), m_path)) && !out.empty()) {
+                        ZipFiles(out);
+                    }
+                });
+            });
+        }
+    }
+
+    options->Add<SidebarEntryCallback>("Advanced"_i18n, [this](){
+        DisplayAdvancedOptions();
+    });
+}
+
+void FsView::DisplayAdvancedOptions() {
+    auto options = std::make_unique<Sidebar>("Advanced Options"_i18n, Sidebar::Side::RIGHT);
+    ON_SCOPE_EXIT(App::Push(std::move(options)));
+
+    if (IsSd() && !m_selected_count && !m_entries_current.empty() && GetEntry().IsDir()) {
+        const auto path = GetNewPathCurrent();
+        if (path != "/" && path != "/switch") {
+            if (homebrew::IsSearchPath(path)) {
+                options->Add<SidebarEntryCallback>("Delete Homebrew Search Paths"_i18n, [path](){
+                    const auto prompt = "Remove Homebrew Search Path?"_i18n + "\n\n" + path.toString();
+                    App::Push<OptionBox>(prompt, "Back"_i18n, "Delete"_i18n, 0, [path](auto index){
+                        if (!index || *index != 1) {
+                            return;
+                        }
+
+                        if (homebrew::RemoveSearchPath(path)) {
+                            App::PopToMenu();
+                            App::Notify("Homebrew search path removed."_i18n);
+                        } else {
+                            App::Notify("Failed to remove Homebrew search path"_i18n);
+                        }
+                    });
+                });
+            } else {
+                options->Add<SidebarEntryCallback>("Add to Homebrew Search Paths"_i18n, [path](){
+                    if (homebrew::AddSearchPath(path)) {
+                        App::PopToMenu();
+                        App::Notify("Homebrew search path added."_i18n);
+                    } else {
+                        App::Notify("Failed to add Homebrew search path"_i18n);
+                    }
+                });
+            }
+        }
+    }
+
+    if (!m_fs_entry.IsReadOnly()) {
+        options->Add<SidebarEntryCallback>("Create File"_i18n, [this](){
+            std::string out;
+            const auto header = "Set File Name"_i18n;
+            if (R_SUCCEEDED(swkbd::ShowText(out, header.c_str(), header.c_str(), fs::AppendPath(m_path, ""))) && !out.empty()) {
+                App::PopToMenu();
+
+                fs::FsPath full_path;
+                if (out.starts_with(m_fs_entry.root.s)) {
+                    full_path = out;
+                } else {
+                    full_path = fs::AppendPath(m_path, out);
+                }
+
+                m_fs->CreateDirectoryRecursivelyWithPath(full_path);
+                if (R_SUCCEEDED(m_fs->CreateFile(full_path, 0, 0))) {
+                    log_write("created file: %s\n", full_path.s);
+                    Scan(m_path);
+                } else {
+                    log_write("failed to create file: %s\n", full_path.s);
+                }
+            }
+        });
+
+        options->Add<SidebarEntryCallback>("Create Folder"_i18n, [this](){
+            std::string out;
+            const auto header = "Set Folder Name"_i18n;
+            if (R_SUCCEEDED(swkbd::ShowText(out, header.c_str(), header.c_str(), fs::AppendPath(m_path, ""))) && !out.empty()) {
+                App::PopToMenu();
+
+                fs::FsPath full_path;
+                if (out.starts_with(m_fs_entry.root.s)) {
+                    full_path = out;
+                } else {
+                    full_path = fs::AppendPath(m_path, out);
+                }
+
+                if (R_SUCCEEDED(m_fs->CreateDirectoryRecursively(full_path))) {
+                    log_write("created dir: %s\n", full_path.s);
+                    Scan(m_path);
+                } else {
+                    log_write("failed to create dir: %s\n", full_path.s);
+                }
+            }
+        });
+    }
+
+    if (m_entries_current.size() && !m_selected_count && GetEntry().IsFile() && GetEntry().file_size < 1024*64) {
+        options->Add<SidebarEntryCallback>("Edit as text"_i18n, [this](){
+            App::Push<fileview::Menu>(GetFs(), GetNewPathCurrent());
+        });
+    }
+
+    if (m_entries_current.size() && !m_selected_count && IsExtension(GetEntry().GetExtension(), THEME_MUSIC_EXTENSIONS)) {
+        options->Add<SidebarEntryCallback>("Set as background music"_i18n, [this](){
+            const auto rc = App::SetDefaultBackgroundMusic(GetFs(), GetNewPathCurrent());
+            App::PushErrorBox(rc, "Failed to set default music path"_i18n);
+        });
+    }
+
+    if (m_entries_current.size() && !m_selected_count && GetEntry().IsFile()) {
+        options->Add<SidebarEntryCallback>("Hash"_i18n, [this](){
+            auto options = std::make_unique<Sidebar>("Hash Options"_i18n, Sidebar::Side::RIGHT);
+            ON_SCOPE_EXIT(App::Push(std::move(options)));
+
+            options->Add<SidebarEntryCallback>("CRC32"_i18n, [this](){
+                DisplayHash(hash::Type::Crc32);
+            });
+            options->Add<SidebarEntryCallback>("MD5"_i18n, [this](){
+                DisplayHash(hash::Type::Md5);
+            });
+            options->Add<SidebarEntryCallback>("SHA1"_i18n, [this](){
+                DisplayHash(hash::Type::Sha1);
+            });
+            options->Add<SidebarEntryCallback>("SHA256"_i18n, [this](){
+                DisplayHash(hash::Type::Sha256);
+            });
+            options->Add<SidebarEntryCallback>("/dev/null (Speed Test)"_i18n, [this](){
+                DisplayHash(hash::Type::Null);
+            });
+        });
+    }
+
+    options->Add<SidebarEntryBool>("Ignore read only"_i18n, m_menu->m_ignore_read_only.Get(), [this](bool& v_out){
+        m_menu->m_ignore_read_only.Set(v_out);
+        m_fs->SetIgnoreReadOnly(v_out);
+    });
+}
+
+void FsView::MountFileFs(const MountFsFunc& mount_func, const UmountFsFunc& umount_func) {
+    fs::FsPath mount;
+    const auto rc = mount_func(GetFs(), GetNewPathCurrent(), mount);
+    App::PushErrorBox(rc, "Failed to mount FS."_i18n);
+
+    if (R_SUCCEEDED(rc)) {
+        auto fs = std::make_shared<FsStdioWrapper>(mount, [mount, umount_func](){
+            umount_func(mount);
+        });
+
+        MountFsHelper(fs, GetEntry().GetName());
+    }
+}
+
+Base::Base(u32 flags, u32 options)
+: MenuBase{"FileBrowser"_i18n, flags}
+, m_options{options} {
+    Init(CreateFs(FS_ENTRY_DEFAULT), FS_ENTRY_DEFAULT, {}, false);
+}
+
+Base::Base(const std::shared_ptr<fs::Fs>& fs, const FsEntry& fs_entry, const fs::FsPath& path, bool is_custom, u32 flags, u32 options)
+: MenuBase{"FileBrowser"_i18n, flags}
+, m_options{options} {
+    Init(fs, fs_entry, path, is_custom);
+}
+
+void Base::Update(Controller* controller, TouchInfo* touch) {
+    if (g_change_signalled.exchange(false)) {
+
+        if (IsSplitScreen()) {
+            view_left->SortAndFindLastFile(true);
+            view_right->SortAndFindLastFile(true);
+        } else {
+            view->SortAndFindLastFile(true);
+        }
+    }
+
+    // workaround the buttons not being display properly.
+    // basically, inherit all actions from the view, draw them,
+    // then restore state after.
+    const auto view_actions = view->GetActions();
+    m_actions.insert_range(view_actions);
+    ON_SCOPE_EXIT(RemoveActions(view_actions));
+
+    MenuBase::Update(controller, touch);
+    view->Update(controller, touch);
+}
+
+void Base::Draw(NVGcontext* vg, Theme* theme) {
+    // see Base::Update().
+    const auto view_actions = view->GetActions();
+    m_actions.insert_range(view_actions);
+    ON_SCOPE_EXIT(RemoveActions(view_actions));
+
+    MenuBase::Draw(vg, theme);
+
+    if (IsSplitScreen()) {
+        view_left->Draw(vg, theme);
+        view_right->Draw(vg, theme);
+
+        if (view == view_left.get()) {
+            gfx::drawRect(vg, view_right->GetPos(), theme->GetColour(ThemeEntryID_FOCUS), 5);
+        } else {
+            gfx::drawRect(vg, view_left->GetPos(), theme->GetColour(ThemeEntryID_FOCUS), 5);
+        }
+
+        gfx::drawRect(vg, SCREEN_WIDTH/2, GetY(), 1, GetH(), theme->GetColour(ThemeEntryID_LINE));
+    } else {
+        view->Draw(vg, theme);
+    }
+}
+
+void Base::OnFocusGained() {
+    MenuBase::OnFocusGained();
+
+    if (IsSplitScreen()) {
+        view_left->OnFocusGained();
+        view_right->OnFocusGained();
+    } else {
+        view->OnFocusGained();
+    }
+
+    if (!m_loaded_assoc_entries) {
+        m_loaded_assoc_entries = true;
+        log_write("loading assoc entries\n");
+        LoadAssocEntries();
+    }
+}
+
+void Base::OnClick(FsView* view, const FsEntry& fs_entry, const FileEntry& entry, const fs::FsPath& path) {
+    view->OnClick();
+}
+
+auto Base::FindFileAssocFor() -> std::vector<FileAssocEntry> {
+    // only support roms in correctly named folders, sorry!
+    const auto db_indexs = GetRomDatabaseFromPath(view->m_path);
+    const auto& entry = view->GetEntry();
+    const auto extension = entry.GetExtension();
+    const auto internal_extension = entry.GetInternalExtension();
+    if (extension.empty() && internal_extension.empty()) {
+        // log_write("failed to get extension for db: %s path: %s\n", database_entry.c_str(), m_path);
+        return {};
+    }
+
+    std::vector<FileAssocEntry> out_entries;
+    for (const auto& assoc : m_assoc_entries) {
+        if (!assoc.IsExtension(extension, internal_extension)) {
+            continue;
+        }
+
+        if (assoc.database.empty()) {
+            log_write("found global ext: %s\n", assoc.path.s);
+            out_entries.emplace_back(assoc);
+            continue;
+        }
+
+        bool database_matches{};
+        for (const auto& assoc_db : assoc.database) {
+            for (const auto db_idx : db_indexs) {
+                if (PATHS[db_idx].IsDatabase(assoc_db)) {
+                    database_matches = true;
+                    break;
+                }
+            }
+            if (database_matches) {
+                break;
+            }
+        }
+
+        if (database_matches) {
+            out_entries.emplace_back(assoc);
+        }
+    }
+
+    return out_entries;
+}
+
+void Base::LoadAssocEntriesPath(const fs::FsPath& path) {
+    auto dir = opendir(path);
+    if (!dir) {
+        return;
+    }
+    ON_SCOPE_EXIT(closedir(dir));
+
+    while (auto d = readdir(dir)) {
+        if (d->d_name[0] == '.') {
+            continue;
+        }
+
+        if (d->d_type != DT_REG) {
+            continue;
+        }
+
+        const auto ext = std::strrchr(d->d_name, '.');
+        if (!ext || strcasecmp(ext, ".ini")) {
+            continue;
+        }
+
+        const auto full_path = GetNewPath(path, d->d_name);
+        FileAssocEntry assoc{};
+
+        ini_browse([](const mTCHAR *Section, const mTCHAR *Key, const mTCHAR *Value, void *UserData) {
+            auto assoc = static_cast<FileAssocEntry*>(UserData);
+            if (!std::strcmp(Key, "path")) {
+                assoc->path = Value;
+            } else if (!std::strcmp(Key, "supported_extensions")) {
+                for (const auto& p : std::views::split(std::string_view{Value}, '|')) {
+                    if (p.empty()) {
+                        continue;
+                    }
+                    assoc->ext.emplace_back(p.data(), p.size());
+                }
+            } else if (!std::strcmp(Key, "database")) {
+                for (const auto& p : std::views::split(std::string_view{Value}, '|')) {
+                    if (p.empty()) {
+                        continue;
+                    }
+                    assoc->database.emplace_back(p.data(), p.size());
+                }
+            } else if (!std::strcmp(Key, "use_base_name")) {
+                if (!std::strcmp(Value, "true") || !std::strcmp(Value, "1")) {
+                    assoc->use_base_name = true;
+                }
+            }
+            return 1;
+        }, &assoc, full_path);
+
+        if (assoc.ext.empty()) {
+            continue;
+        }
+
+        assoc.name.assign(d->d_name, ext - d->d_name);
+
+        // if path isn't empty, check if the file exists
+        bool file_exists{};
+        if (!assoc.path.empty()) {
+            file_exists = view->m_fs->FileExists(assoc.path);
+        } else {
+            auto nros = homebrew::GetNroEntries();
+            if (nros.empty()) {
+                if (m_nro_entries.empty()) {
+                    nro_scan("/switch", m_nro_entries);
+                    nros = m_nro_entries;
+                }
+            }
+
+            const auto nro_name = assoc.name + ".nro";
+            for (const auto& nro : nros) {
+                const auto len = std::strlen(nro.path);
+                if (len < nro_name.length()) {
+                    continue;
+                }
+                if (!strcasecmp(nro.path + len - nro_name.length(), nro_name.c_str())) {
+                    assoc.path = nro.path;
+                    file_exists = true;
+                    break;
+                }
+            }
+        }
+
+        // after all of that, the file doesn't exist :(
+        if (!file_exists) {
+            // log_write("removing: %s\n", assoc.name.c_str());
+            continue;
+        }
+
+        // log_write("\tpath: %s\n", assoc.path.s);
+        // log_write("\tname: %s\n", assoc.name.c_str());
+        // for (const auto& ext : assoc.ext) {
+        //     log_write("\t\text: %s\n", ext.c_str());
+        // }
+        // for (const auto& db : assoc.database) {
+        //     log_write("\t\tdb: %s\n", db.c_str());
+        // }
+
+        m_assoc_entries.emplace_back(assoc);
+    }
+}
+
+void Base::LoadAssocEntries() {
+    if (m_options & FsOption_LoadAssoc) {
+        // load from romfs first
+        if (R_SUCCEEDED(romfsInit())) {
+            LoadAssocEntriesPath("romfs:/assoc/");
+            romfsExit();
+        }
+        // then load custom entries
+        LoadAssocEntriesPath("/config/sphaira/assoc/");
+    }
+}
+
+void Base::UpdateSubheading() {
+    const auto index = view->m_entries_current.empty() ? 0 : view->m_index + 1;
+    this->SetSubHeading(std::to_string(index) + " / " + std::to_string(view->m_entries_current.size()));
+}
+
+void Base::SetSplitScreen(bool enable) {
+    if (!(m_options & FsOption_CanSplit)) {
+        return;
+    }
+
+    if (m_split_screen != enable) {
+        m_split_screen = enable;
+
+        if (m_split_screen) {
+            const auto change_view = [this](FsView* new_view){
+                if (view != new_view) {
+                    view->OnFocusLost();
+                    view = new_view;
+                    view->OnFocusGained();
+                    SetTitleSubHeading(view->m_path);
+                    UpdateSubheading();
+                }
+            };
+
+            // load second screen as a copy of the left side.
+            view->SetSide(ViewSide::Left);
+            view_right = std::make_unique<FsView>(view, ViewSide::Right);
+            change_view(view_right.get());
+
+            SetAction(Button::LEFT, Action{[this, change_view](){
+                change_view(view_left.get());
+            }});
+            SetAction(Button::RIGHT, Action{[this, change_view](){
+                change_view(view_right.get());
+            }});
+        } else {
+            if (view == view_right.get()) {
+                view_left = std::move(view_right);
+            }
+
+            view_right = {};
+            view = view_left.get();
+            view->SetSide(ViewSide::Left);
+
+            RemoveAction(Button::LEFT);
+            RemoveAction(Button::RIGHT);
+            ResetSelection();
+        }
+    }
+}
+
+void Base::RefreshViews() {
+    ResetSelection();
+
+    if (IsSplitScreen()) {
+        view_left->Scan(view_left->m_path);
+        view_right->Scan(view_right->m_path);
+    } else {
+        view->Scan(view->m_path);
+    }
+}
+
+void Base::PromptIfShouldExit() {
+    if (IsTab()) {
+        return;
+    }
+
+    if (m_options & FsOption_DoNotPrompt) {
+        SetPop();
+        return;
+    }
+
+    App::Push<ui::OptionBox>(
+        "Close FileBrowser?"_i18n,
+        "No"_i18n, "Yes"_i18n, 1, [this](auto op_index){
+            if (op_index && *op_index) {
+                SetPop();
+            }
+        }
+    );
+}
+
+auto Base::CreateFs(const FsEntry& fs_entry) -> std::shared_ptr<fs::Fs> {
+    switch (fs_entry.type) {
+        case FsType::Sd:
+            return std::make_shared<fs::FsNativeSd>(m_ignore_read_only.Get());
+        case FsType::ImageNand:
+            return std::make_shared<fs::FsNativeImage>(FsImageDirectoryId_Nand);
+        case FsType::ImageSd:
+            return std::make_shared<fs::FsNativeImage>(FsImageDirectoryId_Sd);
+        case FsType::Stdio:
+            return std::make_shared<fs::FsStdio>(true, fs_entry.root);
+        case FsType::Custom:
+            return m_custom_fs;
+    }
+
+    std::unreachable();
+}
+
+void Base::Init(const std::shared_ptr<fs::Fs>& fs, const FsEntry& fs_entry, const fs::FsPath& path, bool is_custom) {
+    if (m_options & FsOption_CanSplit) {
+        SetAction(Button::L3, Action{"Split"_i18n, [this](){
+            SetSplitScreen(IsSplitScreen() ^ 1);
+        }});
+    }
+
+    if (!IsTab()) {
+        SetAction(Button::SELECT, Action{"Close"_i18n, [this](){
+            PromptIfShouldExit();
+        }});
+    }
+
+    if (is_custom) {
+        m_custom_fs = fs;
+        m_custom_fs_entry = fs_entry;
+    }
+
+    log_write("creating view\n");
+
+    view_left = std::make_unique<FsView>(this, fs, path, fs_entry, ViewSide::Left);
+    view = view_left.get();
+}
+
+void MountFsHelper(const std::shared_ptr<fs::Fs>& fs, const fs::FsPath& name) {
+    const filebrowser::FsEntry fs_entry{
+        .name = name,
+        .root = fs->Root(),
+        .type = filebrowser::FsType::Custom,
+        .flags = filebrowser::FsEntryFlag_ReadOnly,
+    };
+
+    const auto options = FsOption_All &~ FsOption_LoadAssoc;
+    App::Push<filebrowser::Menu>(fs, fs_entry, fs->Root(), options);
+}
+
+} // namespace sphaira::ui::menu::filebrowser

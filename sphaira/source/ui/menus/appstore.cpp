@@ -1,4 +1,5 @@
 #include "ui/menus/appstore.hpp"
+#include "ui/menus/homebrew.hpp"
 #include "ui/sidebar.hpp"
 #include "ui/popup_list.hpp"
 #include "ui/progress_box.hpp"
@@ -13,6 +14,14 @@
 #include "yyjson_helper.hpp"
 #include "swkbd.hpp"
 #include "i18n.hpp"
+#include "hasher.hpp"
+#include "threaded_file_transfer.hpp"
+#include "nro.hpp"
+#include "nacp_compat.hpp"
+#include "web.hpp"
+#include "minizip_helper.hpp"
+
+#include "utils/utils.hpp"
 
 #include <minIni.h>
 #include <string>
@@ -20,21 +29,40 @@
 #include <yyjson.h>
 #include <stb_image.h>
 #include <minizip/unzip.h>
-#include <mbedtls/md5.h>
+#include <algorithm>
+#include <cctype>
 #include <ranges>
 #include <utility>
 
 namespace sphaira::ui::menu::appstore {
 namespace {
 
-constexpr fs::FsPath REPO_PATH{"/switch/sphaira/cache/appstore/repo.json"};
 constexpr fs::FsPath CACHE_PATH{"/switch/sphaira/cache/appstore"};
-constexpr auto URL_BASE = "https://switch.cdn.fortheusers.org";
-constexpr auto URL_JSON = "https://switch.cdn.fortheusers.org/repo.json";
+constexpr fs::FsPath STORE_CONFIG_PATH{"/config/sphaira/appstoreAPI.ini"};
+constexpr auto STORE_CONFIG_SECTION = "STORE";
+constexpr auto STORE_CONFIG_SECTION_LEGACY = "appstore";
+constexpr auto OFFICIAL_STORE_NAME = "HB App Store";
+constexpr auto OFFICIAL_STORE_URL = "https://switch.cdn.fortheusers.org";
+constexpr std::size_t MAX_STORE_SOURCES = 32;
+constexpr std::size_t MAX_STORE_PACKAGES = 20000;
 constexpr auto URL_POST_FEEDBACK = "http://switchbru.com/appstore/feedback";
 constexpr auto URL_GET_FEEDACK = "http://switchbru.com/appstore/feedback";
 
-constexpr const char* INI_SECTION = "appstore";
+constexpr const u8 UPDATE_IMAGE_DATA[]{
+    #embed <icons/UPDATE.png>
+};
+
+constexpr const u8 GET_IMAGE_DATA[]{
+    #embed <icons/GET.png>
+};
+
+constexpr const u8 LOCAL_IMAGE_DATA[]{
+    #embed <icons/LOCAL.png>
+};
+
+constexpr const u8 INSTALLED_IMAGE_DATA[]{
+    #embed <icons/INSTALLED.png>
+};
 
 constexpr const char* FILTER_STR[] = {
     "All",
@@ -59,33 +87,102 @@ constexpr const char* ORDER_STR[] = {
     "Asc",
 };
 
+auto HashStore(std::string_view value) -> u64 {
+    u64 hash = 1469598103934665603ULL;
+    for (const auto c : value) {
+        hash ^= static_cast<u8>(c);
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
+auto IsRemoteUrl(std::string_view value) -> bool {
+    return value.starts_with("https://") || value.starts_with("http://");
+}
+
+auto TrimStoreUrl(std::string value) -> std::string {
+    while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back()))) {
+        value.pop_back();
+    }
+    const auto first = std::ranges::find_if(value, [](char c){ return !std::isspace(static_cast<unsigned char>(c)); });
+    value.erase(value.begin(), first);
+    while (value.size() > 8 && value.back() == '/') {
+        value.pop_back();
+    }
+    return value;
+}
+
+auto StoreBaseUrl(std::string url) -> std::string {
+    url = TrimStoreUrl(std::move(url));
+    constexpr std::string_view suffix{"/repo.json"};
+    if (url.size() >= suffix.size() && !strcasecmp(url.c_str() + url.size() - suffix.size(), suffix.data())) {
+        url.resize(url.size() - suffix.size());
+    } else if (url.size() >= 5 && !strcasecmp(url.c_str() + url.size() - 5, ".json")) {
+        // A source may point directly to an arbitrarily named catalog. Resolve
+        // relative package resources beside that catalog, not below the JSON
+        // filename itself.
+        const auto scheme = url.find("://");
+        const auto slash = url.find_last_of('/');
+        if (slash != std::string::npos && (scheme == std::string::npos || slash > scheme + 2)) {
+            url.resize(slash);
+        }
+    }
+    return url;
+}
+
+auto BuildRepoUrl(const StoreSource& source) -> std::string {
+    const auto url = TrimStoreUrl(source.url);
+    if (url.ends_with(".json")) {
+        return url;
+    }
+    return url + "/repo.json";
+}
+
+auto ResolveResourceUrl(const Entry& entry, std::string_view resource, std::string_view fallback) -> std::string {
+    if (resource.empty()) {
+        resource = fallback;
+    }
+    if (IsRemoteUrl(resource)) {
+        return std::string{resource};
+    }
+
+    if (!resource.empty() && resource.front() == '/') {
+        const auto scheme = entry.store_base.find("://");
+        const auto slash = scheme == std::string::npos ? std::string::npos : entry.store_base.find('/', scheme + 3);
+        if (slash != std::string::npos) {
+            return entry.store_base.substr(0, slash) + std::string{resource};
+        }
+    }
+
+    return entry.store_base + (resource.empty() || resource.front() == '/' ? "" : "/") + std::string{resource};
+}
+
 auto BuildIconUrl(const Entry& e) -> std::string {
-    char out[0x100];
-    std::snprintf(out, sizeof(out), "%s/packages/%s/icon.png", URL_BASE, e.name.c_str());
-    return out;
+    return ResolveResourceUrl(e, e.icon_url, "packages/" + e.name + "/icon.png");
 }
 
 auto BuildBannerUrl(const Entry& e) -> std::string {
-    char out[0x100];
-    std::snprintf(out, sizeof(out), "%s/packages/%s/screen.png", URL_BASE, e.name.c_str());
-    return out;
+    return ResolveResourceUrl(e, e.banner_url, "packages/" + e.name + "/screen.png");
+}
+
+auto BuildManifestUrl(const Entry& e) -> std::string {
+    return ResolveResourceUrl(e, e.manifest_url, "packages/" + e.name + "/manifest.install");
 }
 
 auto BuildZipUrl(const Entry& e) -> std::string {
-    char out[0x100];
-    std::snprintf(out, sizeof(out), "%s/zips/%s.zip", URL_BASE, e.name.c_str());
-    return out;
+    const auto& resource = !e.download_url.empty() ? e.download_url : (!e.zip_url.empty() ? e.zip_url : e.resource_url);
+    return ResolveResourceUrl(e, resource, "zips/" + e.name + ".zip");
 }
 
 auto BuildIconCachePath(const Entry& e) -> fs::FsPath {
     fs::FsPath out;
-    std::snprintf(out, sizeof(out), "%s/icons/%s.png", CACHE_PATH.s, e.name.c_str());
+    std::snprintf(out, sizeof(out), "%s/stores/%016llx/icons/%s.png", CACHE_PATH.s, static_cast<unsigned long long>(e.store_id), e.name.c_str());
     return out;
 }
 
 auto BuildBannerCachePath(const Entry& e) -> fs::FsPath {
     fs::FsPath out;
-    std::snprintf(out, sizeof(out), "%s/banners/%s.png", CACHE_PATH.s, e.name.c_str());
+    std::snprintf(out, sizeof(out), "%s/stores/%016llx/banners/%s.png", CACHE_PATH.s, static_cast<unsigned long long>(e.store_id), e.name.c_str());
     return out;
 }
 
@@ -99,7 +196,13 @@ auto BuildScreensCachePath(const Entry& e, u8 num) -> fs::FsPath {
 
 // use appstore path in order to maintain compat with appstore
 auto BuildPackageCachePath(const Entry& e) -> fs::FsPath {
-    return "/switch/appstore/.get/packages/" + e.name;
+    if (e.store_id == HashStore(OFFICIAL_STORE_URL)) {
+        return "/switch/appstore/.get/packages/" + e.name;
+    }
+
+    fs::FsPath out;
+    std::snprintf(out, sizeof(out), "/switch/appstore/.get/stores/%016llx/packages/%s", static_cast<unsigned long long>(e.store_id), e.name.c_str());
+    return out;
 }
 
 auto BuildInfoCachePath(const Entry& e) -> fs::FsPath {
@@ -133,15 +236,63 @@ void from_json(yyjson_val* json, Entry& e) {
         JSON_SET_STR(details);
         JSON_SET_UINT(app_dls);
         JSON_SET_STR(md5);
+        JSON_SET_STR(sha256);
+        JSON_SET_STR(icon_url);
+        JSON_SET_STR(banner_url);
+        JSON_SET_STR(manifest_url);
+        JSON_SET_STR(download_url);
+        JSON_SET_STR(zip_url);
+        JSON_SET_STR(resource_url);
     );
 }
 
-void from_json(const fs::FsPath& path, std::vector<appstore::Entry>& e) {
-    yyjson_read_err err;
-    JSON_INIT_VEC_FILE(path, nullptr, &err);
-    JSON_OBJ_ITR(
-        JSON_SET_ARR_OBJ2(packages, e);
-    );
+auto from_json(const fs::FsPath& path, std::vector<appstore::Entry>& entries) -> bool {
+    yyjson_read_err error{};
+    auto document = yyjson_read_file(path, YYJSON_READ_NOFLAG, nullptr, &error);
+    R_UNLESS(document, false);
+    ON_SCOPE_EXIT(yyjson_doc_free(document));
+
+    const auto root = yyjson_doc_get_root(document);
+    R_UNLESS(root && yyjson_is_obj(root), false);
+    const auto packages = yyjson_obj_get(root, "packages");
+    R_UNLESS(packages && yyjson_is_arr(packages), false);
+
+    const auto count = yyjson_arr_size(packages);
+    R_UNLESS(count <= MAX_STORE_PACKAGES, false);
+    entries.clear();
+    entries.resize(count);
+
+    size_t index{}, max{};
+    yyjson_val* package{};
+    yyjson_arr_foreach(packages, index, max, package) {
+        from_json(package, entries[index]);
+    }
+    return true;
+}
+
+auto IsSafePackageName(std::string_view name) -> bool {
+    if (name.empty() || name.size() > 128 || name == "." || name == "..") {
+        return false;
+    }
+    return std::ranges::none_of(name, [](char c){
+        const auto value = static_cast<unsigned char>(c);
+        return value < 0x20 || c == '/' || c == '\\' || c == ':';
+    });
+}
+
+auto IsSafeManifestPath(std::string_view path) -> bool {
+    if (path.empty() || path.size() >= PATH_MAX || path.find('\\') != std::string_view::npos) {
+        return false;
+    }
+
+    while (!path.empty() && path.front() == '/') {
+        path.remove_prefix(1);
+    }
+    return !path.empty()
+        && path != ".."
+        && !path.starts_with("../")
+        && !path.ends_with("/..")
+        && path.find("/../") == std::string_view::npos;
 }
 
 auto ParseManifest(std::span<const char> view) -> ManifestEntries {
@@ -155,7 +306,21 @@ auto ParseManifest(std::span<const char> view) -> ManifestEntries {
 
         ManifestEntry entry{};
         entry.command = line[0];
-        std::strncpy(entry.path, line.data() + 3, line.size() - 3);
+        if (entry.command != 'E' && entry.command != 'U' && entry.command != 'G') {
+            continue;
+        }
+
+        auto path = std::string_view{line.data() + 3, line.size() - 3};
+        if (!path.empty() && path.back() == '\r') {
+            path.remove_suffix(1);
+        }
+        if (!IsSafeManifestPath(path)) {
+            log_write("[APPSTORE] rejected unsafe manifest path\n");
+            continue;
+        }
+
+        std::memcpy(entry.path.s, path.data(), path.size());
+        entry.path.s[path.size()] = '\0';
         entries.emplace_back(entry);
     }
 
@@ -173,25 +338,58 @@ auto LoadAndParseManifest(const Entry& e) -> ManifestEntries {
     return ParseManifest(std::span{(const char*)data.data(), data.size()});
 }
 
+auto EntryLoadImageData(std::span<const u8> image_buf, LazyImage& image) -> bool {
+    // already have the image
+    if (image.image) {
+        // log_write("warning, tried to load image: %s when already loaded\n", path);
+        return true;
+    }
+    if (image_buf.empty() || image_buf.size() > 8 * 1024 * 1024) {
+        return false;
+    }
+
+    int probe_w{}, probe_h{}, probe_channels{};
+    if (!stbi_info_from_memory(image_buf.data(), image_buf.size(), &probe_w, &probe_h, &probe_channels)
+        || probe_w <= 0 || probe_h <= 0 || probe_w > 4096 || probe_h > 4096) {
+        return false;
+    }
+
+    auto vg = App::GetVg();
+
+    int channels_in_file;
+    auto buf = stbi_load_from_memory(image_buf.data(), image_buf.size(), &image.w, &image.h, &channels_in_file, 4);
+    if (buf) {
+        ON_SCOPE_EXIT(stbi_image_free(buf));
+        std::memcpy(image.first_pixel, buf, sizeof(image.first_pixel));
+        image.image = nvgCreateImageRGBA(vg, image.w, image.h, 0, buf);
+    }
+
+    return image.image;
+}
+
 auto EntryLoadImageFile(fs::Fs& fs, const fs::FsPath& path, LazyImage& image) -> bool {
     // already have the image
     if (image.image) {
         // log_write("warning, tried to load image: %s when already loaded\n", path);
         return true;
     }
-    auto vg = App::GetVg();
+
+    fs::File file;
+    s64 file_size{};
+    if (R_FAILED(fs.OpenFile(path, FsOpenMode_Read, &file))
+        || R_FAILED(file.GetSize(&file_size))
+        || file_size <= 0
+        || file_size > 8 * 1024 * 1024) {
+        log_write("invalid image file size: %s\n", path.s);
+        return false;
+    }
+    file.Close();
 
     std::vector<u8> image_buf;
     if (R_FAILED(fs.read_entire_file(path, image_buf))) {
         log_write("failed to load image from file: %s\n", path.s);
     } else {
-        int channels_in_file;
-        auto buf = stbi_load_from_memory(image_buf.data(), image_buf.size(), &image.w, &image.h, &channels_in_file, 4);
-        if (buf) {
-            ON_SCOPE_EXIT(stbi_image_free(buf));
-            std::memcpy(image.first_pixel, buf, sizeof(image.first_pixel));
-            image.image = nvgCreateImageRGBA(vg, image.w, image.h, 0, buf);
-        }
+        EntryLoadImageData(image_buf, image);
     }
 
     if (!image.image) {
@@ -236,24 +434,21 @@ void DrawIcon(NVGcontext* vg, const LazyImage& l, const LazyImage& d, float x, f
     bool crop = false;
     if (iw < w || ih < h) {
         rounded_image = false;
-        gfx::drawRect(vg, x, y, w, h, nvgRGB(i.first_pixel[0], i.first_pixel[1], i.first_pixel[2]), rounded);
+        gfx::drawRect(vg, x, y, w, h, nvgRGB(i.first_pixel[0], i.first_pixel[1], i.first_pixel[2]), rounded ? 5 : 0);
     }
     if (iw > w || ih > h) {
         crop = true;
         nvgSave(vg);
         nvgIntersectScissor(vg, x, y, w, h);
     }
-    if (rounded_image) {
-        gfx::drawImageRounded(vg, ix, iy, iw, ih, i.image);
-    } else {
-        gfx::drawImage(vg, ix, iy, iw, ih, i.image);
-    }
+
+    gfx::drawImage(vg, ix, iy, iw, ih, i.image, rounded_image ? 5 : 0);
     if (crop) {
         nvgRestore(vg);
     }
 }
 
-void DrawIcon(NVGcontext* vg, const LazyImage& l, const LazyImage& d, Vec4 vec, bool rounded = true, float scale = 1.0) {
+void DrawIcon(NVGcontext* vg, const LazyImage& l, const LazyImage& d, const Vec4& vec, bool rounded = true, float scale = 1.0) {
     DrawIcon(vg, l, d, vec.x, vec.y, vec.w, vec.h, rounded, scale);
 }
 
@@ -275,12 +470,13 @@ void ReadFromInfoJson(Entry& e) {
     if (doc) {
         const auto root = yyjson_doc_get_root(doc);
         const auto version = yyjson_obj_get(root, "version");
-        if (version) {
-            if (!std::strcmp(yyjson_get_str(version), e.version.c_str())) {
+        if (version && yyjson_is_str(version)) {
+            const auto installed_version = yyjson_get_str(version);
+            if (installed_version && !std::strcmp(installed_version, e.version.c_str())) {
                 e.status = EntryStatus::Installed;
             } else {
                 e.status = EntryStatus::Update;
-                log_write("info.json said %s needs update: %s vs %s\n", e.name.c_str(), yyjson_get_str(version), e.version.c_str());
+                log_write("info.json said %s needs update: %s vs %s\n", e.name.c_str(), installed_version ? installed_version : "", e.version.c_str());
             }
         }
         // log_write("got info for: %s\n", e.name.c_str());
@@ -290,15 +486,14 @@ void ReadFromInfoJson(Entry& e) {
 
 // this ignores ShouldExit() as leaving somthing in a half
 // deleted state is a bad idea :)
-auto UninstallApp(ProgressBox* pbox, const Entry& entry) -> bool {
+auto UninstallApp(ProgressBox* pbox, const Entry& entry) -> Result {
     const auto manifest = LoadAndParseManifest(entry);
     fs::FsNativeSd fs;
 
     if (manifest.empty()) {
-        if (entry.binary.empty()) {
-            return false;
+        if (!entry.binary.empty()) {
+            R_TRY(fs.DeleteFile(entry.binary));
         }
-        fs.DeleteFile(entry.binary);
     } else {
         for (auto& e : manifest) {
             pbox->NewTransfer(e.path);
@@ -309,6 +504,7 @@ auto UninstallApp(ProgressBox* pbox, const Entry& entry) -> bool {
                 log_write("failed to delete file: %s\n", safe_buf.s);
             } else {
                 log_write("deleted file: %s\n", safe_buf.s);
+                svcSleepThread(1e+5);
                 // todo: delete empty directories!
                 // fs::delete_directory(safe_buf);
             }
@@ -317,13 +513,14 @@ auto UninstallApp(ProgressBox* pbox, const Entry& entry) -> bool {
 
     // remove directory, this will also delete manifest and info
     const auto dir = BuildPackageCachePath(entry);
-    pbox->NewTransfer("Removing "_i18n + dir);
+    pbox->NewTransfer(i18n::Reorder("Removing ", dir.toString()));
     if (R_FAILED(fs.DeleteDirectoryRecursively(dir))) {
         log_write("failed to delete folder: %s\n", dir.s);
     } else {
         log_write("deleted: %s\n", dir.s);
     }
-    return true;
+
+    R_SUCCEED();
 }
 
 // this is called by ProgressBox on a seperate thread
@@ -332,107 +529,82 @@ auto UninstallApp(ProgressBox* pbox, const Entry& entry) -> bool {
 // 2. md5 check the zip
 // 3. parse manifest and unzip everything to placeholder
 // 4. move everything from placeholder to normal location
-auto InstallApp(ProgressBox* pbox, const Entry& entry) -> bool {
+auto InstallApp(ProgressBox* pbox, const Entry& entry) -> Result {
     static const fs::FsPath zip_out{"/switch/sphaira/cache/appstore/temp.zip"};
-    constexpr auto chunk_size = 1024 * 512; // 512KiB
 
     fs::FsNativeSd fs;
-    R_TRY_RESULT(fs.GetFsOpenResult(), false);
+    R_TRY(fs.GetFsOpenResult());
+
+    // check if we can download the entire zip to mem for faster download / extract times.
+    // Repository sizes are expressed in KiB. Stream unknown or >=300 MiB
+    // archives to the SD card so a malformed third-party entry cannot exhaust
+    // application memory.
+    const auto file_download = App::IsApplet() || !entry.filesize || entry.filesize >= 300 * 1024;
+    curl::ApiResult api_result{};
 
     // 1. download the zip
     if (!pbox->ShouldExit()) {
-        pbox->NewTransfer("Downloading "_i18n + entry.title);
+        pbox->NewTransfer(i18n::Reorder("Downloading ", entry.title));
         log_write("starting download\n");
 
         const auto url = BuildZipUrl(entry);
-        if (!curl::Api().ToFile(
+        curl::Api api{
             curl::Url{url},
-            curl::Path{zip_out},
             curl::OnProgress{pbox->OnDownloadProgressCallback()}
-        ).success) {
-            log_write("error with download\n");
-            return false;
+        };
+
+        if (file_download) {
+            api.SetOption(curl::Path{zip_out});
+            api_result = curl::ToFile(api);
+        } else {
+            api_result = curl::ToMemory(api);
         }
+
+        R_UNLESS(api_result.success, Result_AppstoreFailedZipDownload);
     }
 
     ON_SCOPE_EXIT(fs.DeleteFile(zip_out));
 
-    // 2. md5 check the zip
-    if (!pbox->ShouldExit()) {
-        pbox->NewTransfer("Checking MD5"_i18n);
-        log_write("starting md5 check\n");
+    // 2. Verify the strongest checksum supplied by the repository. Custom
+    // direct-resource entries may omit checksums, in which case ZIP CRCs are
+    // still verified during extraction.
+    const auto hash_type = entry.sha256.size() == 64 ? hash::Type::Sha256 : hash::Type::Md5;
+    const auto& expected_hash = hash_type == hash::Type::Sha256 ? entry.sha256 : entry.md5;
+    if (!pbox->ShouldExit() && (expected_hash.size() == 32 || expected_hash.size() == 64)) {
+        pbox->NewTransfer(hash_type == hash::Type::Sha256 ? "Checking SHA-256"_i18n : "Checking MD5"_i18n);
+        log_write("starting package hash check\n");
 
-        FsFile f;
-        if (R_FAILED(fs.OpenFile(zip_out, FsOpenMode_Read, &f))) {
-            return false;
-        }
-        ON_SCOPE_EXIT(fsFileClose(&f));
-
-        s64 size;
-        if (R_FAILED(fsFileGetSize(&f, &size))) {
-            return false;
-        }
-
-        mbedtls_md5_context ctx;
-        mbedtls_md5_init(&ctx);
-        ON_SCOPE_EXIT(mbedtls_md5_free(&ctx));
-
-        if (mbedtls_md5_starts_ret(&ctx)) {
-            log_write("failed to start ret\n");
+        std::string hash_out;
+        if (file_download) {
+            R_TRY(hash::Hash(pbox, hash_type, &fs, zip_out, hash_out));
+        } else {
+            R_TRY(hash::Hash(pbox, hash_type, api_result.data, hash_out));
         }
 
-        std::vector<u8> chunk(chunk_size);
-        s64 offset{};
-        while (offset < size) {
-            if (pbox->ShouldExit()) {
-                return false;
-            }
-
-            u64 bytes_read;
-            if (R_FAILED(fsFileRead(&f, offset, chunk.data(), chunk.size(), 0, &bytes_read))) {
-                log_write("failed to read file offset: %zd size: %zd\n", offset, size);
-                return false;
-            }
-
-            if (mbedtls_md5_update_ret(&ctx, chunk.data(), bytes_read)) {
-                log_write("failed to update ret\n");
-                return false;
-            }
-
-            offset += bytes_read;
-            pbox->UpdateTransfer(offset, size);
+        if (hash_out.size() != expected_hash.size() || strncasecmp(hash_out.data(), expected_hash.data(), expected_hash.size())) {
+            log_write("bad package hash\n");
+            R_THROW(Result_AppstoreFailedMd5);
         }
+    }
 
-        u8 md5_out[16];
-        if (mbedtls_md5_finish_ret(&ctx, (u8*)md5_out)) {
-            return false;
-        }
-
-        // convert md5 to hex string
-        char md5_str[sizeof(md5_out) * 2 + 1];
-        for (u32 i = 0; i < sizeof(md5_out); i++) {
-            std::sprintf(md5_str + i * 2, "%02x", md5_out[i]);
-        }
-
-        if (strncasecmp(md5_str, entry.md5.data(), entry.md5.length())) {
-            log_write("bad md5: %.*s vs %.*s\n", 32, md5_str, 32, entry.md5.c_str());
-            return false;
-        }
+    mz::MzSpan mz_span{api_result.data};
+    zlib_filefunc64_def file_func;
+    if (!file_download) {
+        mz::FileFuncSpan(&mz_span, &file_func);
+    } else {
+        mz::FileFuncStdio(&file_func);
     }
 
     // 3. extract the zip
     if (!pbox->ShouldExit()) {
-        auto zfile = unzOpen64(zip_out);
-        if (!zfile) {
-            log_write("failed to open zip: %s\n", zip_out.s);
-            return false;
-        }
+        auto zfile = unzOpen2_64(zip_out, &file_func);
+        R_UNLESS(zfile, Result_UnzOpen2_64);
         ON_SCOPE_EXIT(unzClose(zfile));
 
         // get manifest
         if (UNZ_END_OF_LIST_OF_FILE == unzLocateFile(zfile, "manifest.install", 0)) {
             log_write("failed to find manifest.install\n");
-            return false;
+            R_THROW(Result_UnzLocateFile);
         }
 
         ManifestEntries new_manifest;
@@ -440,138 +612,101 @@ auto InstallApp(ProgressBox* pbox, const Entry& entry) -> bool {
         {
             if (UNZ_OK != unzOpenCurrentFile(zfile)) {
                 log_write("failed to open current file\n");
-                return false;
+                R_THROW(Result_UnzOpenCurrentFile);
             }
             ON_SCOPE_EXIT(unzCloseCurrentFile(zfile));
 
             unz_file_info64 info;
             if (UNZ_OK != unzGetCurrentFileInfo64(zfile, &info, 0, 0, 0, 0, 0, 0)) {
                 log_write("failed to get current info\n");
-                return false;
+                R_THROW(Result_UnzGetGlobalInfo64);
+            }
+
+            if (!info.uncompressed_size || info.uncompressed_size > 2 * 1024 * 1024) {
+                log_write("manifest has invalid size\n");
+                R_THROW(Result_AppstoreFailedParseManifest);
             }
 
             std::vector<char> manifest_data(info.uncompressed_size);
             if ((int)info.uncompressed_size != unzReadCurrentFile(zfile, manifest_data.data(), manifest_data.size())) {
                 log_write("failed to read manifest file\n");
-                return false;
+                R_THROW(Result_UnzReadCurrentFile);
             }
 
             new_manifest = ParseManifest(manifest_data);
             if (new_manifest.empty()) {
                 log_write("manifest is empty!\n");
-                return false;
+                R_THROW(Result_AppstoreFailedParseManifest);
             }
         }
 
-        const auto unzip_to = [pbox, &fs, zfile](const fs::FsPath& inzip, fs::FsPath output) -> bool {
+        const auto unzip_to = [&](const fs::FsPath& inzip, const fs::FsPath& output) -> Result {
             pbox->NewTransfer(inzip);
 
             if (UNZ_END_OF_LIST_OF_FILE == unzLocateFile(zfile, inzip, 0)) {
                 log_write("failed to find %s\n", inzip.s);
-                return false;
+                R_THROW(Result_UnzLocateFile);
             }
 
             if (UNZ_OK != unzOpenCurrentFile(zfile)) {
                 log_write("failed to open current file\n");
-                return false;
+                R_THROW(Result_UnzOpenCurrentFile);
             }
             ON_SCOPE_EXIT(unzCloseCurrentFile(zfile));
 
             unz_file_info64 info;
             if (UNZ_OK != unzGetCurrentFileInfo64(zfile, &info, 0, 0, 0, 0, 0, 0)) {
                 log_write("failed to get current info\n");
-                return false;
+                R_THROW(Result_UnzGetCurrentFileInfo64);
             }
 
-            if (output[0] != '/') {
-                output = fs::AppendPath("/", output);
+            auto path = output;
+            if (path[0] != '/') {
+                path = fs::AppendPath("/", path);
             }
 
-            // create directories
-            fs.CreateDirectoryRecursivelyWithPath(output);
-
-            Result rc;
-            if (R_FAILED(rc = fs.CreateFile(output, info.uncompressed_size, 0)) && rc != FsError_PathAlreadyExists) {
-                log_write("failed to create file: %s 0x%04X\n", output.s, rc);
-                return false;
-            }
-
-            FsFile f;
-            if (R_FAILED(rc = fs.OpenFile(output, FsOpenMode_Write, &f))) {
-                log_write("failed to open file: %s 0x%04X\n", output.s, rc);
-                return false;
-            }
-            ON_SCOPE_EXIT(fsFileClose(&f));
-
-            if (R_FAILED(rc = fsFileSetSize(&f, info.uncompressed_size))) {
-                log_write("failed to set file size: %s 0x%04X\n", output.s, rc);
-                return false;
-            }
-
-            std::vector<char> buf(chunk_size);
-            u64 offset{};
-            while (offset < info.uncompressed_size) {
-                if (pbox->ShouldExit()) {
-                    return false;
-                }
-
-                const auto bytes_read = unzReadCurrentFile(zfile, buf.data(), buf.size());
-                if (bytes_read <= 0) {
-                    log_write("failed to read zip file: %s\n", inzip.s);
-                    return false;
-                }
-
-                if (R_FAILED(rc = fsFileWrite(&f, offset, buf.data(), bytes_read, FsWriteOption_None))) {
-                    log_write("failed to write file: %s 0x%04X\n", output.s, rc);
-                    return false;
-                }
-
-                pbox->UpdateTransfer(offset, info.uncompressed_size);
-                offset += bytes_read;
-            }
-
-            return true;
+            return thread::TransferUnzip(pbox, zfile, &fs, path, info.uncompressed_size, info.crc);
         };
 
-        // unzip manifest and info
-        if (!unzip_to("info.json", BuildInfoCachePath(entry))) {
-            return false;
-        }
-        if (!unzip_to("manifest.install", BuildManifestCachePath(entry))) {
-            return false;
-        }
+        // unzip manifest, info and all entries.
+        TimeStamp ts;
+        #if 1
+        R_TRY(unzip_to("info.json", BuildInfoCachePath(entry)));
+        R_TRY(unzip_to("manifest.install", BuildManifestCachePath(entry)));
+        #endif
 
-        for (auto& new_entry : new_manifest) {
-            if (pbox->ShouldExit()) {
+        R_TRY(thread::TransferUnzipAll(pbox, zfile, &fs, "/", [&](const fs::FsPath& name, fs::FsPath& path) -> bool {
+            const auto it = std::ranges::find_if(new_manifest, [&name](auto& e){
+                return !strcasecmp(name, e.path);
+            });
+
+            if (it == new_manifest.end()) [[unlikely]] {
                 return false;
             }
 
-            switch (new_entry.command) {
+            pbox->NewTransfer(it->path);
+
+            switch (it->command) {
                 case 'E': // both are the same?
                 case 'U':
-                    break;
+                    return true;
 
-                case 'G': { // checks if file exists, if not, extract
-                    if (fs.FileExists(fs::AppendPath("/", new_entry.path))) {
-                        continue;
-                    }
-                }   break;
+                case 'G': // checks if file exists, if not, extract
+                    return !fs.FileExists(fs::AppendPath("/", it->path));
 
                 default:
-                    log_write("bad command: %c\n", new_entry.command);
-                    continue;
+                    log_write("bad command: %c\n", it->command);
+                    return false;
             }
+        }));
 
-            if (!unzip_to(new_entry.path, new_entry.path)) {
-                return false;
-            }
-        }
+        log_write("\n\t[APPSTORE] finished extract new, time taken: %.2fs %zums\n\n", ts.GetSecondsD(), ts.GetMs());
 
         // finally finally, remove files no longer in the manifest
         for (auto& old_entry : old_manifest) {
             bool found = false;
             for (auto& new_entry : new_manifest) {
-                if (!std::strcmp(old_entry.path, new_entry.path)) {
+                if (!strcasecmp(old_entry.path, new_entry.path)) {
                     found = true;
                     break;
                 }
@@ -584,19 +719,28 @@ auto InstallApp(ProgressBox* pbox, const Entry& entry) -> bool {
                     log_write("failed to delete: %s\n", safe_buf.s);
                 } else {
                     log_write("deleted file: %s\n", safe_buf.s);
+                    svcSleepThread(1e+5);
                 }
             }
         }
     }
 
     log_write("finished install :)\n");
-    return true;
+    R_SUCCEED();
+}
+
+// case-insensitive version of str.find()
+auto FindCaseInsensitive(std::string_view base, std::string_view term) -> bool {
+    const auto it = std::search(base.cbegin(), base.cend(), term.cbegin(), term.cend(), [](char a, char b){
+        return std::toupper(static_cast<unsigned char>(a)) == std::toupper(static_cast<unsigned char>(b));
+    });
+    return it != base.cend();
 }
 
 } // namespace
 
 EntryMenu::EntryMenu(Entry& entry, const LazyImage& default_icon, Menu& menu)
-: MenuBase{entry.title}
+: MenuBase{entry.title, MenuFlag_None}
 , m_entry{entry}
 , m_default_icon{default_icon}
 , m_menu{menu} {
@@ -604,24 +748,28 @@ EntryMenu::EntryMenu(Entry& entry, const LazyImage& default_icon, Menu& menu)
         std::make_pair(Button::DPAD_DOWN | Button::RS_DOWN, Action{[this](){
             if (m_index < (m_options.size() - 1)) {
                 SetIndex(m_index + 1);
-                App::PlaySoundEffect(SoundEffect_Focus);
+                App::PlaySoundEffect(SoundEffect::Focus);
             }
         }}),
         std::make_pair(Button::DPAD_UP | Button::RS_UP, Action{[this](){
             if (m_index != 0) {
                 SetIndex(m_index - 1);
-                App::PlaySoundEffect(SoundEffect_Focus);
+                App::PlaySoundEffect(SoundEffect::Focus);
             }
         }}),
         std::make_pair(Button::X, Action{"Options"_i18n, [this](){
-            auto sidebar = std::make_shared<Sidebar>("Options"_i18n, Sidebar::Side::RIGHT);
-            sidebar->Add(std::make_shared<SidebarEntryCallback>("More by Author"_i18n, [this](){
+            auto options = std::make_unique<Sidebar>("Options"_i18n, Sidebar::Side::RIGHT);
+            ON_SCOPE_EXIT(App::Push(std::move(options)));
+
+            options->Add<SidebarEntryCallback>("More by Author"_i18n, [this](){
                 m_menu.SetAuthor();
                 SetPop();
-            }, true));
-            sidebar->Add(std::make_shared<SidebarEntryCallback>("Leave Feedback"_i18n, [this](){
+            }, true);
+
+            options->Add<SidebarEntryCallback>("Leave Feedback"_i18n, [this](){
                 std::string out;
-                if (R_SUCCEEDED(swkbd::ShowText(out)) && !out.empty()) {
+                std::string header = "Leave feedback for " + m_entry.title;
+                if (R_SUCCEEDED(swkbd::ShowText(out, header.c_str())) && !out.empty()) {
                     const auto post = "name=" "switch_user" "&package=" + m_entry.name + "&message=" + out;
                     const auto file = BuildFeedbackCachePath(m_entry);
 
@@ -639,18 +787,52 @@ EntryMenu::EntryMenu(Entry& entry, const LazyImage& default_icon, Menu& menu)
                         }
                     });
                 }
-            }, true));
-            App::Push(sidebar);
+            }, true);
+
+            if (App::IsApplication() && !m_entry.url.empty()) {
+                options->Add<SidebarEntryCallback>("Visit Website"_i18n, [this](){
+                    WebShow(m_entry.url);
+                });
+            }
         }}),
         std::make_pair(Button::B, Action{"Back"_i18n, [this](){
             SetPop();
+        }}),
+        std::make_pair(Button::L2, Action{"Files"_i18n, [this](){
+            m_show_file_list ^= 1;
+
+            if (m_show_file_list && !m_manifest_list && m_file_list_state == ImageDownloadState::None) {
+                m_file_list_state = ImageDownloadState::Progress;
+                const auto path = BuildManifestCachePath(m_entry);
+                std::vector<u8> data;
+
+                if (R_SUCCEEDED(fs::FsNativeSd().read_entire_file(path, data))) {
+                    m_file_list_state = ImageDownloadState::Done;
+                    data.push_back('\0');
+                    m_manifest_list = std::make_unique<ScrollableText>((const char*)data.data(), 0, 374, 250, 768, 18);
+                } else {
+                    curl::Api().ToMemoryAsync(
+                        curl::Url{BuildManifestUrl(m_entry)},
+                        curl::StopToken{this->GetToken()},
+                        curl::OnComplete{[this](auto& result){
+                            if (result.success) {
+                                m_file_list_state = ImageDownloadState::Done;
+                                result.data.push_back('\0');
+                                m_manifest_list = std::make_unique<ScrollableText>((const char*)result.data.data(), 0, 374, 250, 768, 18);
+                            } else {
+                                m_file_list_state = ImageDownloadState::Failed;
+                            }
+                        }}
+                    );
+                }
+            }
         }})
     );
 
-    SetTitleSubHeading("by " + m_entry.author);
+    SetTitleSubHeading("by "_i18n + m_entry.author);
 
-    m_details = std::make_shared<ScrollableText>(m_entry.details, 0, 374, 250, 768, 18);
-    m_changelog = std::make_shared<ScrollableText>(m_entry.changelog, 0, 374, 250, 768, 18);
+    m_details = std::make_unique<ScrollableText>(m_entry.details, 0, 374, 250, 768, 18);
+    m_changelog = std::make_unique<ScrollableText>(m_entry.changelog, 0, 374, 250, 768, 18);
 
     m_show_changlog ^= 1;
     ShowChangelogAction();
@@ -692,7 +874,13 @@ EntryMenu::~EntryMenu() {
 void EntryMenu::Update(Controller* controller, TouchInfo* touch) {
     MenuBase::Update(controller, touch);
 
-    m_detail_changelog->Update(controller, touch);
+    if (m_show_file_list) {
+        if (m_manifest_list) {
+            m_manifest_list->Update(controller, touch);
+        }
+    } else {
+        m_detail_changelog->Update(controller, touch);
+    }
 }
 
 void EntryMenu::Draw(NVGcontext* vg, Theme* theme) {
@@ -720,9 +908,9 @@ void EntryMenu::Draw(NVGcontext* vg, Theme* theme) {
     text_start_y += text_inc_y;
     gfx::drawTextArgs(vg, text_start_x, text_start_y, font_size, NVG_ALIGN_LEFT | NVG_ALIGN_TOP, theme->GetColour(ThemeEntryID_TEXT), "updated: %s"_i18n.c_str(), m_entry.updated.c_str());
     text_start_y += text_inc_y;
-    gfx::drawTextArgs(vg, text_start_x, text_start_y, font_size, NVG_ALIGN_LEFT | NVG_ALIGN_TOP, theme->GetColour(ThemeEntryID_TEXT), "category: %s"_i18n.c_str(), m_entry.category.c_str());
+    gfx::drawTextArgs(vg, text_start_x, text_start_y, font_size, NVG_ALIGN_LEFT | NVG_ALIGN_TOP, theme->GetColour(ThemeEntryID_TEXT), "category: %s"_i18n.c_str(), i18n::get(m_entry.category).c_str());
     text_start_y += text_inc_y;
-    gfx::drawTextArgs(vg, text_start_x, text_start_y, font_size, NVG_ALIGN_LEFT | NVG_ALIGN_TOP, theme->GetColour(ThemeEntryID_TEXT), "extracted: %.2f MiB"_i18n.c_str(), (double)m_entry.extracted / 1024.0);
+    gfx::drawTextArgs(vg, text_start_x, text_start_y, font_size, NVG_ALIGN_LEFT | NVG_ALIGN_TOP, theme->GetColour(ThemeEntryID_TEXT), "extracted: %s"_i18n.c_str(), utils::formatSizeStorage(m_entry.extracted).c_str());
     text_start_y += text_inc_y;
     gfx::drawTextArgs(vg, text_start_x, text_start_y, font_size, NVG_ALIGN_LEFT | NVG_ALIGN_TOP, theme->GetColour(ThemeEntryID_TEXT), "app_dls: %s"_i18n.c_str(), AppDlToStr(m_entry.app_dls).c_str());
     text_start_y += text_inc_y;
@@ -747,19 +935,30 @@ void EntryMenu::Draw(NVGcontext* vg, Theme* theme) {
         y -= block.h + 18;
     }
 
-    m_detail_changelog->Draw(vg, theme);
+    if (m_show_file_list) {
+        if (m_manifest_list) {
+            m_manifest_list->Draw(vg, theme);
+        } else if (m_file_list_state == ImageDownloadState::Progress) {
+            gfx::drawText(vg, 110, 374, 18, theme->GetColour(ThemeEntryID_TEXT), "Loading..."_i18n.c_str());
+        } else if (m_file_list_state == ImageDownloadState::Failed) {
+            gfx::drawText(vg, 110, 374, 18, theme->GetColour(ThemeEntryID_TEXT), "Failed to download manifest"_i18n.c_str());
+        }
+    } else {
+        m_detail_changelog->Draw(vg, theme);
+    }
 }
 
 void EntryMenu::ShowChangelogAction() {
     std::function<void()> func = std::bind(&EntryMenu::ShowChangelogAction, this);
     m_show_changlog ^= 1;
+    m_show_file_list = false;
 
     if (m_show_changlog) {
         SetAction(Button::L, Action{"Details"_i18n, func});
-        m_detail_changelog = m_changelog;
+        m_detail_changelog = m_changelog.get();
     } else {
         SetAction(Button::L, Action{"Changelog"_i18n, func});
-        m_detail_changelog = m_details;
+        m_detail_changelog = m_details.get();
     }
 }
 
@@ -769,35 +968,41 @@ void EntryMenu::UpdateOptions() {
     };
 
     const auto install = [this](){
-        App::Push(std::make_shared<ProgressBox>("Installing "_i18n + m_entry.title, [this](auto pbox){
+        App::Push<ProgressBox>(m_entry.image.image, "Downloading "_i18n, m_entry.title, [this](auto pbox){
             return InstallApp(pbox, m_entry);
-        }, [this](bool success){
-            if (success) {
-                App::Notify("Downloaded "_i18n + m_entry.title);
+        }, [this](Result rc){
+            homebrew::SignalChange();
+            App::PushErrorBox(rc, "Failed to install app"_i18n);
+
+            if (R_SUCCEEDED(rc)) {
+                App::Notify(i18n::Reorder("Downloaded ", m_entry.title));
                 m_entry.status = EntryStatus::Installed;
                 m_menu.SetDirty();
                 UpdateOptions();
             }
-        }, 2));
+        });
     };
 
     const auto uninstall = [this](){
-        App::Push(std::make_shared<ProgressBox>("Uninstalling "_i18n + m_entry.title, [this](auto pbox){
+        App::Push<ProgressBox>(m_entry.image.image, "Uninstalling "_i18n, m_entry.title, [this](auto pbox){
             return UninstallApp(pbox, m_entry);
-        }, [this](bool success){
-            if (success) {
-                App::Notify("Removed "_i18n + m_entry.title);
+        }, [this](Result rc){
+            homebrew::SignalChange();
+            App::PushErrorBox(rc, "Failed to remove app"_i18n);
+
+            if (R_SUCCEEDED(rc)) {
+                App::Notify(i18n::Reorder("Removed ", m_entry.title));
                 m_entry.status = EntryStatus::Get;
                 m_menu.SetDirty();
                 UpdateOptions();
             }
-        }, 2));
+        });
     };
 
     const Option install_option{"Install"_i18n, install};
     const Option update_option{"Update"_i18n, install};
     const Option launch_option{"Launch"_i18n, launch};
-    const Option remove_option{"Remove"_i18n, "Completely remove "_i18n + m_entry.title + '?', uninstall};
+    const Option remove_option{"Remove"_i18n, i18n::Reorder("Completely remove ", m_entry.title) + '?', uninstall};
 
     m_options.clear();
     switch (m_entry.status) {
@@ -832,68 +1037,53 @@ void EntryMenu::SetIndex(s64 index) {
         SetAction(Button::A, Action{option.display_text, option.func});
     } else {
         SetAction(Button::A, Action{option.display_text, [this, option](){
-            App::Push(std::make_shared<OptionBox>(option.confirm_text, "No"_i18n, "Yes"_i18n, 1, [this, option](auto op_index){
+            App::Push<OptionBox>(option.confirm_text, "No"_i18n, "Yes"_i18n, 1, [this, option](auto op_index){
                 if (op_index && *op_index) {
                     option.func();
                 }
-            }));
+            });
         }});
     }
 }
 
-auto toLower(const std::string& str) -> std::string {
-	std::string lower;
-	std::transform(str.cbegin(), str.cend(), std::back_inserter(lower), tolower);
-	return lower;
-}
-
-Menu::Menu(const std::vector<NroEntry>& nro_entries) : MenuBase{"AppStore"_i18n}, m_nro_entries{nro_entries} {
+Menu::Menu(u32 flags) : grid::Menu{"AppStore"_i18n, flags} {
     fs::FsNativeSd fs;
-    fs.CreateDirectoryRecursively("/switch/sphaira/cache/appstore/icons");
-    fs.CreateDirectoryRecursively("/switch/sphaira/cache/appstore/banners");
-    fs.CreateDirectoryRecursively("/switch/sphaira/cache/appstore/screens");
+    fs.CreateDirectoryRecursively(CACHE_PATH);
+    fs.CreateDirectoryRecursively("/config/sphaira");
+    LoadStoreSources();
+    if (m_filter.Get() < 0 || m_filter.Get() >= Filter_MAX) m_filter.Set(Filter_All);
+    if (m_sort.Get() < 0 || m_sort.Get() > SortType_Alphabetical) m_sort.Set(SortType_Updated);
+    if (m_order.Get() < 0 || m_order.Get() > OrderType_Ascending) m_order.Set(OrderType_Descending);
+    if (m_layout.Get() < 0 || m_layout.Get() > LayoutType::LayoutType_GridDetail) m_layout.Set(LayoutType::LayoutType_GridDetail);
 
     this->SetActions(
-        std::make_pair(Button::RIGHT, Action{[this](){
-            if (m_entries_current.empty()) {
-                return;
-            }
+        std::make_pair(Button::B, Action{"Back"_i18n, [this](){
+            if (m_is_author) {
+                m_is_author = false;
+                if (m_is_search) {
+                    SetSearch(m_search_term);
+                } else {
+                    SetFilter();
+                }
 
-            if (m_index < (m_entries_current.size() - 1) && (m_index + 1) % 3 != 0) {
-                SetIndex(m_index + 1);
-                App::PlaySoundEffect(SoundEffect_Scroll);
-                log_write("moved right\n");
-            }
-        }}),
-        std::make_pair(Button::LEFT, Action{[this](){
-            if (m_entries_current.empty()) {
-                return;
-            }
-
-            if (m_index != 0 && (m_index % 3) != 0) {
-                SetIndex(m_index - 1);
-                App::PlaySoundEffect(SoundEffect_Scroll);
-                log_write("moved left\n");
-            }
-        }}),
-        std::make_pair(Button::DOWN, Action{[this](){
-            if (m_list->ScrollDown(m_index, 3, m_entries_current.size())) {
-                SetIndex(m_index);
-            }
-        }}),
-        std::make_pair(Button::UP, Action{[this](){
-            if (m_list->ScrollUp(m_index, 3, m_entries_current.size())) {
-                SetIndex(m_index);
-            }
-        }}),
-        std::make_pair(Button::R2, Action{[this](){
-            if (m_list->ScrollDown(m_index, 9, m_entries_current.size())) {
-                SetIndex(m_index);
-            }
-        }}),
-        std::make_pair(Button::L2, Action{[this](){
-            if (m_list->ScrollUp(m_index, 9, m_entries_current.size())) {
-                SetIndex(m_index);
+                SetIndex(m_entry_author_jump_back);
+                if (m_entry_author_jump_back >= 9) {
+                    m_list->SetYoff((((m_entry_author_jump_back - 9) + 3) / 3) * m_list->GetMaxY());
+                } else {
+                    m_list->SetYoff(0);
+                }
+            } else if (m_is_search) {
+                m_is_search = false;
+                SetFilter();
+                SetIndex(m_entry_search_jump_back);
+                if (m_entry_search_jump_back >= 9) {
+                    m_list->SetYoff(0);
+                    m_list->SetYoff((((m_entry_search_jump_back - 9) + 3) / 3) * m_list->GetMaxY());
+                } else {
+                    m_list->SetYoff(0);
+                }
+            } else {
+                SetPop();
             }
         }}),
         std::make_pair(Button::A, Action{"Info"_i18n, [this](){
@@ -901,11 +1091,11 @@ Menu::Menu(const std::vector<NroEntry>& nro_entries) : MenuBase{"AppStore"_i18n}
                 // log_write("pushing A when empty: size: %zu count: %zu\n", repo_json.size(), m_entries_current.size());
                 return;
             }
-            App::Push(std::make_shared<EntryMenu>(m_entries[m_entries_current[m_index]], m_default_image, *this));
+            App::Push<EntryMenu>(m_entries[m_entries_current[m_index]], m_default_image, *this);
         }}),
         std::make_pair(Button::X, Action{"Options"_i18n, [this](){
-            auto options = std::make_shared<Sidebar>("AppStore Options"_i18n, Sidebar::Side::RIGHT);
-            ON_SCOPE_EXIT(App::Push(options));
+            auto options = std::make_unique<Sidebar>("AppStore Options"_i18n, Sidebar::Side::RIGHT);
+            ON_SCOPE_EXIT(App::Push(std::move(options)));
 
             SidebarEntryArray::Items filter_items;
             filter_items.push_back("All"_i18n);
@@ -927,54 +1117,238 @@ Menu::Menu(const std::vector<NroEntry>& nro_entries) : MenuBase{"AppStore"_i18n}
             order_items.push_back("Descending"_i18n);
             order_items.push_back("Ascending"_i18n);
 
-            options->Add(std::make_shared<SidebarEntryArray>("Filter"_i18n, filter_items, [this, filter_items](s64& index_out){
-                SetFilter((Filter)index_out);
-            }, (s64)m_filter));
+            SidebarEntryArray::Items layout_items;
+            layout_items.push_back("List"_i18n);
+            layout_items.push_back("Icon"_i18n);
+            layout_items.push_back("Grid"_i18n);
 
-            options->Add(std::make_shared<SidebarEntryArray>("Sort"_i18n, sort_items, [this, sort_items](s64& index_out){
-                SetSort((SortType)index_out);
-            }, (s64)m_sort));
+            options->Add<SidebarEntryCallback>("Store Source"_i18n, [this](){
+                ShowStoreSelector();
+            }, true, "Current store: "_i18n + m_store_sources[m_active_store].name);
 
-            options->Add(std::make_shared<SidebarEntryArray>("Order"_i18n, order_items, [this, order_items](s64& index_out){
-                SetOrder((OrderType)index_out);
-            }, (s64)m_order));
+            if (m_active_store > 0) {
+                options->Add<SidebarEntryCallback>("Delete Current Store"_i18n, [this](){
+                    DeleteActiveStore();
+                }, true);
+            }
 
-            options->Add(std::make_shared<SidebarEntryCallback>("Search"_i18n, [this](){
+            options->Add<SidebarEntryArray>("Filter"_i18n, filter_items, [this](s64& index_out){
+                m_filter.Set(index_out);
+                SetFilter();
+            }, m_filter.Get());
+
+            options->Add<SidebarEntryArray>("Sort"_i18n, sort_items, [this](s64& index_out){
+                m_sort.Set(index_out);
+                SortAndFindLastFile();
+            }, m_sort.Get());
+
+            options->Add<SidebarEntryArray>("Order"_i18n, order_items, [this](s64& index_out){
+                m_order.Set(index_out);
+                SortAndFindLastFile();
+            }, m_order.Get());
+
+            options->Add<SidebarEntryArray>("Layout"_i18n, layout_items, [this](s64& index_out){
+                m_layout.Set(index_out);
+                OnLayoutChange();
+            }, m_layout.Get());
+
+            options->Add<SidebarEntryCallback>("Search"_i18n, [this](){
                 std::string out;
-                if (R_SUCCEEDED(swkbd::ShowText(out)) && !out.empty()) {
+                if (R_SUCCEEDED(swkbd::ShowText(out, "Search for app"_i18n.c_str())) && !out.empty()) {
                     SetSearch(out);
                     log_write("got %s\n", out.c_str());
                 }
-            }));
+            });
         }})
     );
 
+    OnLayoutChange();
+    StartStoreDownload();
+}
+
+void Menu::LoadStoreSources() {
+    m_store_sources.clear();
+    m_store_sources.push_back({OFFICIAL_STORE_NAME, OFFICIAL_STORE_URL});
+
+    for (std::size_t i = 1; i < MAX_STORE_SOURCES; ++i) {
+        char name_key[32]{};
+        char url_key[32]{};
+        char name[128]{};
+        char url[PATH_MAX]{};
+        std::snprintf(name_key, sizeof(name_key), "store_%zu_name", i);
+        std::snprintf(url_key, sizeof(url_key), "store_%zu_url", i);
+        ini_gets(STORE_CONFIG_SECTION, name_key, "", name, sizeof(name), STORE_CONFIG_PATH);
+        ini_gets(STORE_CONFIG_SECTION, url_key, "", url, sizeof(url), STORE_CONFIG_PATH);
+        if (!name[0] || !url[0]) {
+            ini_gets(STORE_CONFIG_SECTION_LEGACY, name_key, "", name, sizeof(name), STORE_CONFIG_PATH);
+            ini_gets(STORE_CONFIG_SECTION_LEGACY, url_key, "", url, sizeof(url), STORE_CONFIG_PATH);
+        }
+
+        auto normalized_url = TrimStoreUrl(url);
+        if (name[0] && IsRemoteUrl(normalized_url)) {
+            m_store_sources.push_back({name, std::move(normalized_url)});
+        }
+    }
+
+    auto saved = ini_getl(STORE_CONFIG_SECTION, "store_active", -1, STORE_CONFIG_PATH);
+    if (saved < 0) {
+        saved = ini_getl(STORE_CONFIG_SECTION_LEGACY, "store_active", 0, STORE_CONFIG_PATH);
+    }
+    m_active_store = std::clamp<s64>(saved, 0, m_store_sources.size() - 1);
+    SaveStoreSources();
+}
+
+void Menu::SaveStoreSources() {
+    ini_putl(STORE_CONFIG_SECTION, "store_active", m_active_store, STORE_CONFIG_PATH);
+
+    for (std::size_t i = 0; i < MAX_STORE_SOURCES; ++i) {
+        char name_key[32]{};
+        char url_key[32]{};
+        std::snprintf(name_key, sizeof(name_key), "store_%zu_name", i);
+        std::snprintf(url_key, sizeof(url_key), "store_%zu_url", i);
+
+        if (i < m_store_sources.size()) {
+            ini_puts(STORE_CONFIG_SECTION, name_key, m_store_sources[i].name.c_str(), STORE_CONFIG_PATH);
+            ini_puts(STORE_CONFIG_SECTION, url_key, m_store_sources[i].url.c_str(), STORE_CONFIG_PATH);
+        } else {
+            ini_puts(STORE_CONFIG_SECTION, name_key, "", STORE_CONFIG_PATH);
+            ini_puts(STORE_CONFIG_SECTION, url_key, "", STORE_CONFIG_PATH);
+        }
+    }
+}
+
+void Menu::ShowStoreSelector() {
+    PopupList::Items items;
+    items.reserve(m_store_sources.size() + 1);
+    for (const auto& source : m_store_sources) {
+        items.push_back(source.name);
+    }
+    items.push_back("Add Custom Store..."_i18n);
+
+    App::Push<PopupList>("Select store source"_i18n, items, [this](auto index){
+        if (!index) {
+            return;
+        }
+        if (*index == static_cast<s64>(m_store_sources.size())) {
+            AddStoreSource();
+        } else {
+            SwitchStore(*index);
+        }
+    }, m_active_store);
+}
+
+void Menu::AddStoreSource() {
+    if (m_store_sources.size() >= MAX_STORE_SOURCES) {
+        App::Notify("The store source limit has been reached"_i18n);
+        return;
+    }
+
+    std::string name;
+    if (R_FAILED(swkbd::ShowText(name, "Store Name"_i18n.c_str(), "Enter a name for the store"_i18n.c_str(), nullptr, 1, 96)) || name.empty()) {
+        return;
+    }
+
+    std::string url;
+    if (R_FAILED(swkbd::ShowText(url, "Store URL"_i18n.c_str(), "Enter custom store API (URL)"_i18n.c_str(), "https://", 8, PATH_MAX - 1))) {
+        return;
+    }
+    url = TrimStoreUrl(std::move(url));
+    if (!IsRemoteUrl(url) || url.find_first_of("\r\n\t ") != std::string::npos) {
+        App::Notify("Store URL must be a valid HTTP or HTTPS address"_i18n);
+        return;
+    }
+
+    m_store_sources.push_back({std::move(name), std::move(url)});
+    SwitchStore(m_store_sources.size() - 1);
+}
+
+void Menu::DeleteActiveStore() {
+    if (m_active_store <= 0 || m_active_store >= static_cast<s64>(m_store_sources.size())) {
+        return;
+    }
+
+    const auto name = m_store_sources[m_active_store].name;
+    App::Push<OptionBox>(
+        i18n::Reorder("Delete custom store ", "'" + name + "'") + "?",
+        "Back"_i18n,
+        "Delete"_i18n,
+        0,
+        [this](auto index){
+            if (!index || *index != 1 || m_active_store <= 0) {
+                return;
+            }
+            m_store_sources.erase(m_store_sources.begin() + m_active_store);
+            m_active_store = 0;
+            SaveStoreSources();
+            StartStoreDownload();
+        }
+    );
+}
+
+void Menu::SwitchStore(s64 index) {
+    if (index < 0 || index >= static_cast<s64>(m_store_sources.size())) {
+        return;
+    }
+    m_active_store = index;
+    SaveStoreSources();
+    StartStoreDownload();
+    App::Notify("Selected store: "_i18n + m_store_sources[m_active_store].name);
+}
+
+void Menu::StartStoreDownload() {
+    const auto generation = ++m_store_generation;
+    const auto& source = m_store_sources[m_active_store];
+    const auto store_id = HashStore(StoreBaseUrl(source.url));
+
+    m_entries.clear();
+    for (auto& index : m_entries_index) {
+        index.clear();
+    }
+    m_entries_index_author.clear();
+    m_entries_index_search.clear();
+    m_entries_current = {};
+    m_index = 0;
+    m_is_search = false;
+    m_is_author = false;
+    m_dirty = false;
     m_repo_download_state = ImageDownloadState::Progress;
-    curl::Api().ToFileAsync(
-        curl::Url{URL_JSON},
-        curl::Path{REPO_PATH},
+    SetTitleSubHeading(source.name);
+    SetSubHeading("Loading store catalog..."_i18n);
+
+    fs::FsNativeSd fs;
+    fs::FsPath store_cache;
+    std::snprintf(store_cache, sizeof(store_cache), "%s/stores/%016llx", CACHE_PATH.s, static_cast<unsigned long long>(store_id));
+    fs.CreateDirectoryRecursively(store_cache + "/icons");
+    fs.CreateDirectoryRecursively(store_cache + "/banners");
+    m_repo_path = store_cache + "/repo.json";
+
+    const auto queued = curl::Api().ToFileAsync(
+        curl::Url{BuildRepoUrl(source)},
+        curl::Path{m_repo_path},
         curl::Flags{curl::Flag_Cache},
         curl::StopToken{this->GetToken()},
-        curl::OnComplete{[this](auto& result){
-            if (result.success) {
+        curl::OnComplete{[this, generation](auto& result){
+            if (generation != m_store_generation) {
+                return;
+            }
+
+            const auto has_cache = fs::FsNativeSd().FileExists(m_repo_path);
+            if (result.success || has_cache) {
                 m_repo_download_state = ImageDownloadState::Done;
                 if (HasFocus()) {
                     ScanHomebrew();
                 }
             } else {
                 m_repo_download_state = ImageDownloadState::Failed;
+                SetSubHeading("Failed to load store catalog"_i18n);
             }
-        }
-    });
+        }}
+    );
 
-    m_filter = (Filter)ini_getl(INI_SECTION, "filter", m_filter, App::CONFIG_PATH);
-    m_sort = (SortType)ini_getl(INI_SECTION, "sort", m_sort, App::CONFIG_PATH);
-    m_order = (OrderType)ini_getl(INI_SECTION, "order", m_order, App::CONFIG_PATH);
-
-    const Vec4 v{75, 110, 370, 155};
-    const Vec2 pad{10, 10};
-    m_list = std::make_unique<List>(3, 9, m_pos, v, pad);
-    Sort();
+    if (!queued) {
+        m_repo_download_state = ImageDownloadState::Failed;
+        SetSubHeading("Failed to queue store download"_i18n);
+    }
 }
 
 Menu::~Menu() {
@@ -983,11 +1357,11 @@ Menu::~Menu() {
 
 void Menu::Update(Controller* controller, TouchInfo* touch) {
     MenuBase::Update(controller, touch);
-    m_list->OnUpdate(controller, touch, m_entries_current.size(), [this](auto i) {
-        if (m_index == i) {
+    m_list->OnUpdate(controller, touch, m_index, m_entries_current.size(), [this](bool touch, auto i) {
+        if (touch && m_index == i) {
             FireAction(Button::A);
         } else {
-            App::PlaySoundEffect(SoundEffect_Focus);
+            App::PlaySoundEffect(SoundEffect::Focus);
             SetIndex(i);
         }
     });
@@ -997,7 +1371,10 @@ void Menu::Draw(NVGcontext* vg, Theme* theme) {
     MenuBase::Draw(vg, theme);
 
     if (m_entries.empty()) {
-        gfx::drawTextArgs(vg, SCREEN_WIDTH / 2.f, SCREEN_HEIGHT / 2.f, 36.f, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE, theme->GetColour(ThemeEntryID_TEXT_INFO), "Loading..."_i18n.c_str());
+        const auto message = m_repo_download_state == ImageDownloadState::Failed
+            ? "Failed to load store catalog"_i18n
+            : (m_repo_download_state == ImageDownloadState::Done ? "This store has no packages"_i18n : "Loading..."_i18n);
+        gfx::drawTextArgs(vg, SCREEN_WIDTH / 2.f, SCREEN_HEIGHT / 2.f, 36.f, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE, theme->GetColour(ThemeEntryID_TEXT_INFO), "%s", message.c_str());
         return;
     }
 
@@ -1007,7 +1384,7 @@ void Menu::Draw(NVGcontext* vg, Theme* theme) {
     }
 
     // max images per frame, in order to not hit io / gpu too hard.
-    const int image_load_max = 2;
+    const int image_load_max = 1;
     int image_load_count = 0;
 
     m_list->Draw(vg, theme, m_entries_current.size(), [this, &image_load_count](auto* vg, auto* theme, auto v, auto pos) {
@@ -1031,25 +1408,44 @@ void Menu::Draw(NVGcontext* vg, Theme* theme) {
                 case ImageDownloadState::None: {
                     const auto path = BuildIconCachePath(e);
                     const auto url = BuildIconUrl(e);
+                    const auto entry_name = e.name;
+                    const auto generation = m_store_generation;
                     image.state = ImageDownloadState::Progress;
-                    curl::Api().ToFileAsync(
+                    const auto queued = curl::Api().ToFileAsync(
                         curl::Url{url},
                         curl::Path{path},
                         curl::Flags{curl::Flag_Cache},
                         curl::StopToken{this->GetToken()},
-                        curl::OnComplete{[this, &image](auto& result) {
+                        curl::OnComplete{[this, entry_name, generation](auto& result) {
+                            if (generation != m_store_generation) {
+                                return;
+                            }
+                            const auto it = std::ranges::find_if(m_entries, [&entry_name](const Entry& entry){
+                                return entry.name == entry_name;
+                            });
+                            if (it == m_entries.end()) {
+                                return;
+                            }
+                            auto& completed_image = it->image;
                             if (result.success) {
-                                image.state = ImageDownloadState::Done;
+                                completed_image.state = ImageDownloadState::Done;
                                 // data hasn't changed
                                 if (result.code == 304) {
-                                    image.cached = false;
+                                    completed_image.cached = false;
+                                } else if (completed_image.image) {
+                                    nvgDeleteImage(App::GetVg(), completed_image.image);
+                                    completed_image.image = 0;
+                                    completed_image.cached = false;
                                 }
                             } else {
-                                image.state = ImageDownloadState::Failed;
+                                completed_image.state = ImageDownloadState::Failed;
                                 log_write("failed to download image\n");
                             }
                         }
                     });
+                    if (!queued) {
+                        image.state = ImageDownloadState::Failed;
+                    }
                 }   break;
                 case ImageDownloadState::Progress: {
 
@@ -1069,43 +1465,27 @@ void Menu::Draw(NVGcontext* vg, Theme* theme) {
             }
         }
 
-        auto text_id = ThemeEntryID_TEXT;
-        if (pos == m_index) {
-            text_id = ThemeEntryID_TEXT_SELECTED;
-            gfx::drawRectOutline(vg, theme, 4.f, v);
-        } else {
-            DrawElement(x, y, w, h, ThemeEntryID_GRID);
-        }
+        const auto selected = pos == m_index;
+        const auto image_vec = DrawEntryNoImage(vg, theme, m_layout.Get(), v, selected, e.title.c_str(), e.author.c_str(), e.version.c_str());
 
-        constexpr double image_scale = 256.0 / 115.0;
-        // const float image_size = 256 / image_scale;
-        // const float image_size_h = 150 / image_scale;
-        DrawIcon(vg, e.image, m_default_image, x + 20, y + 20, 115, 115, true, image_scale);
+        const auto image_scale = 256.0 / image_vec.w;
+        DrawIcon(vg, e.image, m_default_image, image_vec.x, image_vec.y, image_vec.w, image_vec.h, true, image_scale);
         // gfx::drawImage(vg, x + 20, y + 20, image_size, image_size_h, image.image ? image.image : m_default_image);
 
-        nvgSave(vg);
-        nvgIntersectScissor(vg, v.x, v.y, w - 30.f, h); // clip
-        {
-            const float font_size = 18;
-            gfx::drawTextArgs(vg, x + 148, y + 45, font_size, NVG_ALIGN_LEFT, theme->GetColour(text_id), e.title.c_str());
-            gfx::drawTextArgs(vg, x + 148, y + 80, font_size, NVG_ALIGN_LEFT, theme->GetColour(text_id), e.author.c_str());
-            gfx::drawTextArgs(vg, x + 148, y + 115, font_size, NVG_ALIGN_LEFT, theme->GetColour(text_id), e.version.c_str());
-        }
-        nvgRestore(vg);
-
+        // todo: fix position on non-grid layout.
         float i_size = 22;
         switch (e.status) {
             case EntryStatus::Get:
-                gfx::drawImageRounded(vg, x + w - 30.f, y + 110, i_size, i_size, m_get.image);
+                gfx::drawImage(vg, x + w - 30.f, y + 110, i_size, i_size, m_get.image, 20);
                 break;
             case EntryStatus::Installed:
-                gfx::drawImageRounded(vg, x + w - 30.f, y + 110, i_size, i_size, m_installed.image);
+                gfx::drawImage(vg, x + w - 30.f, y + 110, i_size, i_size, m_installed.image, 20);
                 break;
             case EntryStatus::Local:
-                gfx::drawImageRounded(vg, x + w - 30.f, y + 110, i_size, i_size, m_local.image);
+                gfx::drawImage(vg, x + w - 30.f, y + 110, i_size, i_size, m_local.image, 20);
                 break;
             case EntryStatus::Update:
-                gfx::drawImageRounded(vg, x + w - 30.f, y + 110, i_size, i_size, m_update.image);
+                gfx::drawImage(vg, x + w - 30.f, y + 110, i_size, i_size, m_update.image, 20);
                 break;
         }
     });
@@ -1116,14 +1496,11 @@ void Menu::OnFocusGained() {
     // log_write("saying we got focus base: size: %zu count: %zu\n", repo_json.size(), m_entries.size());
 
     if (!m_default_image.image) {
-        if (R_SUCCEEDED(romfsInit())) {
-            ON_SCOPE_EXIT(romfsExit());
-            EntryLoadImageFile("romfs:/default.png", m_default_image);
-            EntryLoadImageFile("romfs:/UPDATE.png", m_update);
-            EntryLoadImageFile("romfs:/GET.png", m_get);
-            EntryLoadImageFile("romfs:/LOCAL.png", m_local);
-            EntryLoadImageFile("romfs:/INSTALLED.png", m_installed);
-        }
+        EntryLoadImageData(App::GetDefaultImageData(), m_default_image);
+        EntryLoadImageData(UPDATE_IMAGE_DATA, m_update);
+        EntryLoadImageData(GET_IMAGE_DATA, m_get);
+        EntryLoadImageData(LOCAL_IMAGE_DATA, m_local);
+        EntryLoadImageData(INSTALLED_IMAGE_DATA, m_installed);
     }
 
     if (m_entries.empty()) {
@@ -1134,19 +1511,23 @@ void Menu::OnFocusGained() {
             ScanHomebrew();
         }
     } else {
-        if (m_dirty) {
+        if (m_dirty && !m_entries_current.empty()) {
             m_dirty = false;
             const auto& current_entry = m_entries[m_entries_current[m_index]];
             Sort();
 
             for (u32 i = 0; i < m_entries_current.size(); i++) {
                 if (current_entry.name == m_entries[m_entries_current[i]].name) {
-                    SetIndex(i);
-                    if (i >= 9) {
-                        m_list->SetYoff((((i - 9) + 3) / 3) * m_list->GetMaxY());
+                    const auto index = i;
+                    const auto row = m_list->GetRow();
+                    const auto page = m_list->GetPage();
+                    // guesstimate where the position is
+                    if (index >= page) {
+                        m_list->SetYoff((((index - page) + row) / row) * m_list->GetMaxY());
                     } else {
                         m_list->SetYoff(0);
                     }
+                    SetIndex(i);
                     break;
                 }
             }
@@ -1155,7 +1536,13 @@ void Menu::OnFocusGained() {
 }
 
 void Menu::SetIndex(s64 index) {
-    m_index = index;
+    if (m_entries_current.empty()) {
+        m_index = 0;
+        SetSubHeading("0 / 0");
+        return;
+    }
+
+    m_index = std::clamp<s64>(index, 0, m_entries_current.size() - 1);
     if (!m_index) {
         m_list->SetYoff(0);
     }
@@ -1164,7 +1551,36 @@ void Menu::SetIndex(s64 index) {
 }
 
 void Menu::ScanHomebrew() {
-    from_json(REPO_PATH, m_entries);
+    App::SetBoostMode(true);
+    ON_SCOPE_EXIT(App::SetBoostMode(false));
+
+    m_entries.clear();
+    for (auto& index : m_entries_index) {
+        index.clear();
+    }
+    m_entries_index_author.clear();
+    m_entries_index_search.clear();
+    m_entries_current = {};
+
+    if (!from_json(m_repo_path, m_entries)) {
+        m_repo_download_state = ImageDownloadState::Failed;
+        SetSubHeading("The selected store returned an invalid catalog"_i18n);
+        return;
+    }
+
+    const auto store_base = StoreBaseUrl(m_store_sources[m_active_store].url);
+    const auto store_id = HashStore(store_base);
+    std::erase_if(m_entries, [](const Entry& entry){ return !IsSafePackageName(entry.name); });
+    for (auto& entry : m_entries) {
+        entry.store_base = store_base;
+        entry.store_id = store_id;
+        if (entry.title.empty()) {
+            entry.title = entry.name;
+        }
+        if (entry.author.empty()) {
+            entry.author = "Unknown"_i18n;
+        }
+    }
 
     fs::FsNativeSd fs;
     if (R_FAILED(fs.GetFsOpenResult())) {
@@ -1172,7 +1588,8 @@ void Menu::ScanHomebrew() {
         return;
     }
 
-    // pre-allocate the max size, can shrink later if needed
+    // Pre-allocate once; retaining this capacity makes source reloads and
+    // filter changes substantially cheaper.
     for (auto& index : m_entries_index) {
         index.reserve(m_entries.size());
     }
@@ -1198,10 +1615,12 @@ void Menu::ScanHomebrew() {
             m_entries_index[Filter_Misc].push_back(i);
         }
 
-        // fwiw, this is how N stores update info
-        e.updated_num = std::atoi(e.updated.c_str()); // day
-        e.updated_num += std::atoi(e.updated.c_str() + 3) * 100; // month
-        e.updated_num += std::atoi(e.updated.c_str() + 6) * 100 * 100; // year
+        unsigned day{}, month{}, year{};
+        if (std::sscanf(e.updated.c_str(), "%u/%u/%u", &day, &month, &year) == 3) {
+            e.updated_num = day + month * 100 + year * 10000;
+        } else {
+            e.updated_num = 0;
+        }
 
         e.status = EntryStatus::Get;
         // if binary is present, check for it, if not avalible, report as not installed
@@ -1217,7 +1636,28 @@ void Menu::ScanHomebrew() {
                 // if we get here, this means that we have the file, but not the .info file
                 // report the file as locally installed to match hb-appstore.
                 if (e.status == EntryStatus::Get) {
-                    e.status = EntryStatus::Local;
+                    // filter out some apps.
+                    bool filtered{};
+
+                    // ignore hbmenu if it was replaced with sphaira.
+                    if (e.name == "hbmenu") {
+                        NacpStruct nacp;
+                        if (R_SUCCEEDED(nro_get_nacp(e.binary, nacp))) {
+                            filtered = std::strcmp(NacpLanguageEntries(nacp)[0].name, "nx-hbmenu");
+                        }
+                    }
+                    // ignore single retroarch core.
+                    else if (e.name == "snes9x_2010") {
+                        filtered = true;
+                    }
+                    // todo: filter
+                    // - sys-clk
+
+                    if (!filtered) {
+                        e.status = EntryStatus::Local;
+                    } else {
+                        log_write("filtered: %s path: %s\n", e.name.c_str(), e.binary.c_str());
+                    }
                 }
             }
         }
@@ -1226,19 +1666,20 @@ void Menu::ScanHomebrew() {
         e.image.image = 0; // images are lazy loaded
     }
 
-    for (auto& index : m_entries_index) {
-        index.shrink_to_fit();
-    }
-
-    SetFilter(Filter_All);
-    SetIndex(0);
+    SetFilter();
+    m_repo_download_state = ImageDownloadState::Done;
+    SetSubHeading(m_entries.empty() ? "This store has no packages"_i18n : "");
 }
 
 void Menu::Sort() {
     // log_write("doing sort: size: %zu count: %zu\n", repo_json.size(), m_entries.size());
 
+    const auto sort = m_sort.Get();
+    const auto order = m_order.Get();
+    const auto filter = m_filter.Get();
+
     // returns true if lhs should be before rhs
-    const auto sorter = [this](EntryMini _lhs, EntryMini _rhs) -> bool {
+    const auto sorter = [this, sort, order](EntryMini _lhs, EntryMini _rhs) -> bool {
         const auto& lhs = m_entries[_lhs];
         const auto& rhs = m_entries[_rhs];
 
@@ -1256,11 +1697,11 @@ void Menu::Sort() {
         } else if (!(lhs.status == EntryStatus::Local) && rhs.status == EntryStatus::Local) {
             return false;
         } else {
-            switch (m_sort) {
+            switch (sort) {
                 case SortType_Updated: {
                     if (lhs.updated_num == rhs.updated_num) {
                         return strcasecmp(lhs.name.c_str(), rhs.name.c_str()) < 0;
-                    } else if (m_order == OrderType_Descending) {
+                    } else if (order == OrderType_Descending) {
                         return lhs.updated_num > rhs.updated_num;
                     } else {
                         return lhs.updated_num < rhs.updated_num;
@@ -1269,7 +1710,7 @@ void Menu::Sort() {
                 case SortType_Downloads: {
                     if (lhs.app_dls == rhs.app_dls) {
                         return strcasecmp(lhs.name.c_str(), rhs.name.c_str()) < 0;
-                    } else if (m_order == OrderType_Descending) {
+                    } else if (order == OrderType_Descending) {
                         return lhs.app_dls > rhs.app_dls;
                     } else {
                         return lhs.app_dls < rhs.app_dls;
@@ -1278,14 +1719,14 @@ void Menu::Sort() {
                 case SortType_Size: {
                     if (lhs.extracted == rhs.extracted) {
                         return strcasecmp(lhs.name.c_str(), rhs.name.c_str()) < 0;
-                    } else if (m_order == OrderType_Descending) {
+                    } else if (order == OrderType_Descending) {
                         return lhs.extracted > rhs.extracted;
                     } else {
                         return lhs.extracted < rhs.extracted;
                     }
                 } break;
                 case SortType_Alphabetical: {
-                    if (m_order == OrderType_Descending) {
+                    if (order == OrderType_Descending) {
                         return strcasecmp(lhs.name.c_str(), rhs.name.c_str()) < 0;
                     } else {
                         return strcasecmp(lhs.name.c_str(), rhs.name.c_str()) > 0;
@@ -1299,34 +1740,50 @@ void Menu::Sort() {
 
 
     char subheader[128]{};
-    std::snprintf(subheader, sizeof(subheader), "Filter: %s | Sort: %s | Order: %s"_i18n.c_str(), i18n::get(FILTER_STR[m_filter]).c_str(), i18n::get(SORT_STR[m_sort]).c_str(), i18n::get(ORDER_STR[m_order]).c_str());
+    std::snprintf(subheader, sizeof(subheader), "Filter: %s | Sort: %s | Order: %s"_i18n.c_str(), i18n::get(FILTER_STR[filter]).c_str(), i18n::get(SORT_STR[sort]).c_str(), i18n::get(ORDER_STR[order]).c_str());
     SetTitleSubHeading(subheader);
 
     std::sort(m_entries_current.begin(), m_entries_current.end(), sorter);
 }
 
-void Menu::SetFilter(Filter filter) {
+void Menu::SortAndFindLastFile() {
+    if (m_entries_current.empty()) {
+        Sort();
+        SetIndex(0);
+        return;
+    }
+
+    const auto name = GetEntry().name;
+    Sort();
+    SetIndex(0);
+
+    s64 index = -1;
+    for (u64 i = 0; i < m_entries_current.size(); i++) {
+        if (name == GetEntry(i).name) {
+            index = i;
+            break;
+        }
+    }
+
+    if (index >= 0) {
+        const auto row = m_list->GetRow();
+        const auto page = m_list->GetPage();
+        // guesstimate where the position is
+        if (index >= page) {
+            m_list->SetYoff((((index - page) + row) / row) * m_list->GetMaxY());
+        } else {
+            m_list->SetYoff(0);
+        }
+        SetIndex(index);
+    }
+}
+
+void Menu::SetFilter() {
     m_is_search = false;
     m_is_author = false;
-    RemoveAction(Button::B);
 
-    m_filter = filter;
-    m_entries_current = m_entries_index[m_filter];
-    ini_putl(INI_SECTION, "filter", m_filter, App::CONFIG_PATH);
-    SetIndex(0);
-    Sort();
-}
-
-void Menu::SetSort(SortType sort) {
-    m_sort = sort;
-    ini_putl(INI_SECTION, "sort", m_sort, App::CONFIG_PATH);
-    SetIndex(0);
-    Sort();
-}
-
-void Menu::SetOrder(OrderType order) {
-    m_order = order;
-    ini_putl(INI_SECTION, "order", m_order, App::CONFIG_PATH);
+    const auto filter = std::clamp<long>(m_filter.Get(), Filter_All, Filter_MAX - 1);
+    m_entries_current = m_entries_index[filter];
     SetIndex(0);
     Sort();
 }
@@ -1338,26 +1795,14 @@ void Menu::SetSearch(const std::string& term) {
 
     m_search_term = term;
     m_entries_index_search.clear();
-    const auto query = toLower(m_search_term);
-    const auto npos = std::string::npos;
+    const auto query = m_search_term;
 
     for (u64 i = 0; i < m_entries.size(); i++) {
         const auto& e = m_entries[i];
-        if (toLower(e.title).find(query) != npos || toLower(e.author).find(query) != npos || toLower(e.details).find(query) != npos || toLower(e.description).find(query) != npos) {
+        if (FindCaseInsensitive(e.title, query) || FindCaseInsensitive(e.author, query) || FindCaseInsensitive(e.description, query)) {
             m_entries_index_search.emplace_back(i);
         }
     }
-
-    SetAction(Button::B, Action{"Back"_i18n, [this](){
-        SetFilter(m_filter);
-        SetIndex(m_entry_search_jump_back);
-        if (m_entry_search_jump_back >= 9) {
-            m_list->SetYoff(0);
-            m_list->SetYoff((((m_entry_search_jump_back - 9) + 3) / 3) * m_list->GetMaxY());
-        } else {
-            m_list->SetYoff(0);
-        }
-    }});
 
     m_is_search = true;
     m_entries_current = m_entries_index_search;
@@ -1366,39 +1811,56 @@ void Menu::SetSearch(const std::string& term) {
 }
 
 void Menu::SetAuthor() {
+    if (m_entries_current.empty()) {
+        return;
+    }
+
     if (!m_is_author) {
         m_entry_author_jump_back = m_index;
     }
 
     m_author_term = m_entries[m_entries_current[m_index]].author;
     m_entries_index_author.clear();
+    const auto query = m_author_term;
 
     for (u64 i = 0; i < m_entries.size(); i++) {
         const auto& e = m_entries[i];
-        if (e.author.find(m_author_term) != std::string::npos) {
+        if (FindCaseInsensitive(e.author, query)) {
             m_entries_index_author.emplace_back(i);
         }
     }
-
-    SetAction(Button::B, Action{"Back"_i18n, [this](){
-        if (m_is_search) {
-            SetSearch(m_search_term);
-        } else {
-            SetFilter(m_filter);
-        }
-
-        SetIndex(m_entry_author_jump_back);
-        if (m_entry_author_jump_back >= 9) {
-            m_list->SetYoff((((m_entry_author_jump_back - 9) + 3) / 3) * m_list->GetMaxY());
-        } else {
-            m_list->SetYoff(0);
-        }
-    }});
 
     m_is_author = true;
     m_entries_current = m_entries_index_author;
     SetIndex(0);
     Sort();
+}
+
+void Menu::OnLayoutChange() {
+    m_index = 0;
+    grid::Menu::OnLayoutChange(m_list, m_layout.Get());
+}
+
+LazyImage::LazyImage(LazyImage&& other) noexcept {
+    *this = std::move(other);
+}
+
+auto LazyImage::operator=(LazyImage&& other) noexcept -> LazyImage& {
+    if (this == &other) {
+        return *this;
+    }
+    if (image) {
+        nvgDeleteImage(App::GetVg(), image);
+    }
+
+    image = std::exchange(other.image, 0);
+    w = other.w;
+    h = other.h;
+    tried_cache = other.tried_cache;
+    cached = other.cached;
+    state = other.state;
+    std::memcpy(first_pixel, other.first_pixel, sizeof(first_pixel));
+    return *this;
 }
 
 LazyImage::~LazyImage() {

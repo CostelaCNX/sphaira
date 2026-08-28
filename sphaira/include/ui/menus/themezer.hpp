@@ -2,6 +2,7 @@
 
 #include "ui/menus/menu_base.hpp"
 #include "ui/scrollable_text.hpp"
+#include "ui/scrolling_text.hpp"
 #include "ui/list.hpp"
 #include "option.hpp"
 #include <span>
@@ -16,6 +17,11 @@ enum class ImageDownloadState {
 };
 
 struct LazyImage {
+    LazyImage() = default;
+    LazyImage(const LazyImage&) = delete;
+    auto operator=(const LazyImage&) -> LazyImage& = delete;
+    LazyImage(LazyImage&& other) noexcept;
+    auto operator=(LazyImage&& other) noexcept -> LazyImage&;
     ~LazyImage();
     int image{};
     int w{}, h{};
@@ -73,6 +79,7 @@ struct PackListEntry {
     std::string id{};
     Creator creator{};
     Details details{};
+    Preview preview{};
     std::vector<ThemeEntry> themes{};
 };
 
@@ -103,7 +110,7 @@ struct Config {
     u32 limit{18};
     bool nsfw{false};
 
-    void SetQuery(std::string new_query) {
+    void SetQuery(const std::string& new_query) {
         query = new_query;
     }
 
@@ -111,7 +118,7 @@ struct Config {
         query.clear();
     }
 
-    void SetCreator(Creator new_creator) {
+    void SetCreator(const Creator& new_creator) {
         creator = new_creator.id;
     }
 
@@ -129,13 +136,15 @@ struct PageEntry {
 };
 
 struct Menu final : MenuBase {
-    Menu();
+    Menu(u32 flags);
     ~Menu();
 
+    auto GetShortTitle() const -> const char* override { return "Themezer"; };
     void Update(Controller* controller, TouchInfo* touch) override;
     void Draw(NVGcontext* vg, Theme* theme) override;
     void OnFocusGained() override;
 
+private:
     void SetIndex(s64 index) {
         m_index = index;
         if (!m_index) {
@@ -145,7 +154,7 @@ struct Menu final : MenuBase {
 
     void InvalidateAllPages();
     void PackListDownload();
-    void OnPackListDownload();
+    void DisplayOptions();
 
 private:
     static constexpr inline const char* INI_SECTION = "themezer";
@@ -160,10 +169,16 @@ private:
     s64 m_index{}; // where i am in the array
     std::unique_ptr<List> m_list{};
 
+    ScrollingText m_scroll_name{};
+    ScrollingText m_scroll_author{};
+
     // options
     option::OptionLong m_sort{INI_SECTION, "sort", 0};
     option::OptionLong m_order{INI_SECTION, "order", 0};
     option::OptionBool m_nsfw{INI_SECTION, "nsfw", false};
+
+    bool m_checked_for_nro{};
+    u64 m_generation{};
 };
 
 } // namespace sphaira::ui::menu::themezer

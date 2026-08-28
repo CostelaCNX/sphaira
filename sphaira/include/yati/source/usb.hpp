@@ -1,52 +1,58 @@
 #pragma once
 
 #include "base.hpp"
-#include "fs.hpp"
+#include "usb/usb_installer.hpp"
+
+#include <string>
+#include <vector>
+#include <memory>
 #include <switch.h>
 
 namespace sphaira::yati::source {
 
 struct Usb final : Base {
-    enum { USBModule = 523 };
+    Usb(u64 transfer_timeout) {
+        m_usb = std::make_unique<usb::install::Usb>(transfer_timeout);
+    }
 
-    enum : Result {
-        Result_BadMagic = MAKERESULT(USBModule, 0),
-        Result_BadVersion = MAKERESULT(USBModule, 1),
-        Result_BadCount = MAKERESULT(USBModule, 2),
-        Result_BadTransferSize = MAKERESULT(USBModule, 3),
-        Result_BadTotalSize = MAKERESULT(USBModule, 4),
-    };
+    void SignalCancel() override {
+        m_usb->SignalCancel();
+    }
 
-    Usb(u64 transfer_timeout);
-    ~Usb();
+    bool IsStream() const override {
+        return m_usb->GetFlags() & usb::api::FLAG_STREAM;
+    }
 
-    Result Read(void* buf, s64 off, s64 size, u64* bytes_read) override;
-    Result Finished() const;
+    Result Read(void* buf, s64 off, s64 size, u64* bytes_read) override {
+        return m_usb->Read(buf, off, size, bytes_read);
+    }
 
-    Result Init();
-    Result WaitForConnection(u64 timeout, u32& speed, u32& count);
-    Result GetFileInfo(std::string& name_out, u64& size_out);
+    Result IsUsbConnected(u64 timeout) {
+        return m_usb->IsUsbConnected(timeout);
+    }
+
+    Result WaitForConnection(u64 timeout, std::vector<std::string>& names) {
+        return m_usb->WaitForConnection(timeout, names);
+    }
+
+    Result OpenFile(u32 index, s64& file_size) {
+        return m_usb->OpenFile(index, file_size);
+    }
+
+    Result CloseFile() {
+        return m_usb->CloseFile();
+    }
+
+    auto GetOpenResult() const {
+        return m_usb->GetOpenResult();
+    }
+
+    auto GetCancelEvent() {
+        return m_usb->GetCancelEvent();
+    }
 
 private:
-    enum UsbSessionEndpoint {
-        UsbSessionEndpoint_In = 0,
-        UsbSessionEndpoint_Out = 1,
-    };
-
-    Result SendCommand(s64 off, s64 size) const;
-    Result InternalRead(void* buf, s64 off, s64 size) const;
-
-    bool GetConfigured() const;
-    Event *GetCompletionEvent(UsbSessionEndpoint ep) const;
-    Result WaitTransferCompletion(UsbSessionEndpoint ep, u64 timeout) const;
-    Result TransferAsync(UsbSessionEndpoint ep, void *buffer, u32 size, u32 *out_urb_id) const;
-    Result GetTransferResult(UsbSessionEndpoint ep, u32 urb_id, u32 *out_requested_size, u32 *out_transferred_size) const;
-    Result TransferPacketImpl(bool read, void *page, u32 size, u32 *out_size_transferred, u64 timeout) const;
-
-private:
-    UsbDsInterface* m_interface{};
-    UsbDsEndpoint* m_endpoints[2]{};
-    u64 m_transfer_timeout{};
+    std::unique_ptr<usb::install::Usb> m_usb{};
 };
 
 } // namespace sphaira::yati::source

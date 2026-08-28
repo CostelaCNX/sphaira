@@ -1,8 +1,9 @@
 #include "yati/yati.hpp"
 #include "yati/source/file.hpp"
-#include "yati/source/stdio.hpp"
+#include "yati/source/stream_file.hpp"
 #include "yati/container/nsp.hpp"
 #include "yati/container/xci.hpp"
+#include "msp.hpp"
 
 #include "yati/nx/ncz.hpp"
 #include "yati/nx/nca.hpp"
@@ -12,14 +13,20 @@
 #include "yati/nx/keys.hpp"
 #include "yati/nx/crypto.hpp"
 
+#include "utils/utils.hpp"
+#include "utils/thread.hpp"
+
 #include "ui/progress_box.hpp"
+#include "ui/menus/game_menu.hpp"
+
 #include "app.hpp"
 #include "i18n.hpp"
 #include "log.hpp"
 
-#include <new>
 #include <zstd.h>
 #include <minIni.h>
+#include <algorithm>
+#include <atomic>
 
 namespace sphaira::yati {
 namespace {
@@ -29,51 +36,10 @@ constexpr NcmStorageId NCM_STORAGE_IDS[]{
     NcmStorageId_SdCard,
 };
 
-// custom allocator for std::vector that respects alignment.
-// https://en.cppreference.com/w/cpp/named_req/Allocator
-template <typename T, std::size_t Align>
-struct CustomVectorAllocator {
-public:
-    // https://en.cppreference.com/w/cpp/memory/new/operator_new
-    auto allocate(std::size_t n) -> T* {
-        log_write("allocating ptr size: %zu\n", n);
-        return new(align) T[n];
-    }
-
-    // https://en.cppreference.com/w/cpp/memory/new/operator_delete
-    auto deallocate(T* p, std::size_t n) noexcept -> void {
-        log_write("deleting ptr size: %zu\n", n);
-        ::operator delete[] (p, n, align);
-    }
-
-private:
-    static constexpr inline std::align_val_t align{Align};
-};
-
-template <typename T>
-struct PageAllocator : CustomVectorAllocator<T, 0x1000> {
-    using value_type = T; // used by std::vector
-};
-
-template<class T, class U>
-bool operator==(const PageAllocator <T>&, const PageAllocator <U>&) { return true; }
-
-using PageAlignedVector = std::vector<u8, PageAllocator<u8>>;
-
 constexpr u32 KEYGEN_LIMIT = 0x20;
 
-#if 0
-struct FwVersion {
-    u32 value;
-    auto relstep() const -> u8 { return (value >> 0)  & 0xFFFF; }
-    auto micro() const -> u8 { return (value >> 16) & 0x000F; }
-    auto minor() const -> u8 { return (value >> 20) & 0x003F; }
-    auto major() const -> u8 { return (value >> 26) & 0x003F; }
-    auto hos() const -> u32 { return MAKEHOSVERSION(major(), minor(), micro()); }
-};
-#endif
-
 struct NcaCollection : container::CollectionEntry {
+    nca::Header header{};
     // NcmContentType
     u8 type{};
     NcmContentId content_id{};
@@ -82,6 +48,8 @@ struct NcaCollection : container::CollectionEntry {
     u8 hash[SHA256_HASH_SIZE]{};
     // set true if nca has been modified.
     bool modified{};
+    // set if the nca was not installed.
+    bool skipped{};
 };
 
 struct CnmtCollection : NcaCollection {
@@ -91,7 +59,7 @@ struct CnmtCollection : NcaCollection {
     // if set, the ticket / cert will be installed once all nca's have installed.
     std::vector<FsRightsId> rights_id{};
 
-    NcmContentMetaHeader header{};
+    NcmContentMetaHeader meta_header{};
     NcmContentMetaKey key{};
     NcmContentInfo content_info{};
     std::vector<u8> extended_header{};
@@ -104,8 +72,12 @@ struct TikCollection {
     std::vector<u8> cert{};
     // set via the name of the ticket.
     FsRightsId rights_id{};
+    // retrieved via the master key set in nca.
+    u8 key_gen{};
     // set if ticket is required by an nca.
     bool required{};
+    // set if ticket has already been patched.
+    bool patched{};
 };
 
 struct Yati;
@@ -117,7 +89,7 @@ struct ThreadBuffer {
         buf.reserve(INFLATE_BUFFER_MAX);
     }
 
-    PageAlignedVector buf;
+    std::vector<u8> buf;
     s64 off;
 };
 
@@ -147,7 +119,7 @@ public:
         return ringbuf_capacity() - ringbuf_size();
     }
 
-    void ringbuf_push(PageAlignedVector& buf_in, s64 off_in) {
+    void ringbuf_push(std::vector<u8>& buf_in, s64 off_in) {
         auto& value = this->buf[this->w_index % ringbuf_capacity()];
         value.off = off_in;
         std::swap(value.buf, buf_in);
@@ -155,7 +127,7 @@ public:
         this->w_index = (this->w_index + 1U) % (ringbuf_capacity() * 2U);
     }
 
-    void ringbuf_pop(PageAlignedVector& buf_out, s64& off_out) {
+    void ringbuf_pop(std::vector<u8>& buf_out, s64& off_out) {
         auto& value = this->buf[this->r_index % ringbuf_capacity()];
         off_out = value.off;
         std::swap(value.buf, buf_out);
@@ -175,24 +147,87 @@ struct ThreadData {
         condvarInit(std::addressof(can_decompress_write));
         condvarInit(std::addressof(can_write));
 
+        ueventCreate(&m_uevent_done, false);
+        ueventCreate(&m_uevent_progres, true);
+
         sha256ContextCreate(&sha256);
         // this will be updated with the actual size from nca header.
         write_size = nca->size;
 
-        read_buffer_size = 1024*1024*4;
+        // reduce buffer size to preve
+        if (App::IsFileBaseEmummc()) {
+            read_buffer_size = 1024 * 512;
+        } else {
+            read_buffer_size = 1024*1024*4;
+        }
+
         max_buffer_size = std::max(read_buffer_size, INFLATE_BUFFER_MAX);
     }
 
-    auto GetResults() -> Result;
+    auto GetResults() volatile -> Result;
     void WakeAllThreads();
+
+    auto IsAnyRunning() volatile const -> bool {
+        return read_running || decompress_running || write_running;
+    }
+
+    auto GetWriteOffset() volatile const -> s64 {
+        return write_offset;
+    }
+
+    auto GetWriteSize() volatile const -> s64 {
+        return write_size;
+    }
+
+    auto GetDoneEvent() {
+        return &m_uevent_done;
+    }
+
+    auto GetProgressEvent() {
+        return &m_uevent_progres;
+    }
+
+    void SetReadResult(Result result) {
+        read_result = result;
+
+        // wake up decompress thread as it may be waiting on data that never comes.
+        condvarWakeOne(std::addressof(can_decompress));
+
+        if (R_FAILED(result)) {
+            ueventSignal(GetDoneEvent());
+        }
+    }
+
+    void SetDecompressResult(Result result) {
+        decompress_result = result;
+
+        // wake up write thread as it may be waiting on data that never comes.
+        condvarWakeOne(std::addressof(can_write));
+
+        if (R_FAILED(result)) {
+            ueventSignal(GetDoneEvent());
+        }
+    }
+
+    void SetWriteResult(Result result) {
+        write_result = result;
+
+        // wake up decompress thread as it may be waiting on data that never comes.
+        condvarWakeOne(std::addressof(can_decompress_write));
+
+        ueventSignal(GetDoneEvent());
+    }
 
     Result Read(void* buf, s64 size, u64* bytes_read);
 
-    Result SetDecompressBuf(PageAlignedVector& buf, s64 off, s64 size) {
+    Result SetDecompressBuf(std::vector<u8>& buf, s64 off, s64 size) {
         buf.resize(size);
 
         mutexLock(std::addressof(read_mutex));
         if (!read_buffers.ringbuf_free()) {
+            if (!write_running) {
+                R_SUCCEED();
+            }
             R_TRY(condvarWait(std::addressof(can_read), std::addressof(read_mutex)));
         }
 
@@ -202,9 +237,13 @@ struct ThreadData {
         return condvarWakeOne(std::addressof(can_decompress));
     }
 
-    Result GetDecompressBuf(PageAlignedVector& buf_out, s64& off_out) {
+    Result GetDecompressBuf(std::vector<u8>& buf_out, s64& off_out) {
         mutexLock(std::addressof(read_mutex));
         if (!read_buffers.ringbuf_size()) {
+            if (!read_running) {
+                buf_out.resize(0);
+                R_SUCCEED();
+            }
             R_TRY(condvarWait(std::addressof(can_decompress), std::addressof(read_mutex)));
         }
 
@@ -214,7 +253,7 @@ struct ThreadData {
         return condvarWakeOne(std::addressof(can_read));
     }
 
-    Result SetWriteBuf(PageAlignedVector& buf, s64 size, bool skip_verify) {
+    Result SetWriteBuf(std::vector<u8>& buf, s64 size, bool skip_verify) {
         buf.resize(size);
         if (!skip_verify) {
             sha256ContextUpdate(std::addressof(sha256), buf.data(), buf.size());
@@ -222,6 +261,9 @@ struct ThreadData {
 
         mutexLock(std::addressof(write_mutex));
         if (!write_buffers.ringbuf_free()) {
+            if (!decompress_running) {
+                R_SUCCEED();
+            }
             R_TRY(condvarWait(std::addressof(can_decompress_write), std::addressof(write_mutex)));
         }
 
@@ -231,9 +273,13 @@ struct ThreadData {
         return condvarWakeOne(std::addressof(can_write));
     }
 
-    Result GetWriteBuf(PageAlignedVector& buf_out, s64& off_out) {
+    Result GetWriteBuf(std::vector<u8>& buf_out, s64& off_out) {
         mutexLock(std::addressof(write_mutex));
         if (!write_buffers.ringbuf_size()) {
+            if (!decompress_running) {
+                buf_out.resize(0);
+                R_SUCCEED();
+            }
             R_TRY(condvarWait(std::addressof(can_write), std::addressof(write_mutex)));
         }
 
@@ -257,6 +303,9 @@ struct ThreadData {
     CondVar can_decompress_write{};
     CondVar can_write{};
 
+    UEvent m_uevent_done{};
+    UEvent m_uevent_progres{};
+
     RingBuf<4> read_buffers{};
     RingBuf<4> write_buffers{};
 
@@ -270,32 +319,44 @@ struct ThreadData {
     u64 max_buffer_size{};
 
     // these are shared between threads
-    volatile s64 read_offset{};
-    volatile s64 decompress_offset{};
-    volatile s64 write_offset{};
-    volatile s64 write_size{};
+    std::atomic<s64> read_offset{};
+    std::atomic<s64> decompress_offset{};
+    std::atomic<s64> write_offset{};
+    std::atomic<s64> write_size{};
 
-    volatile Result read_result{};
-    volatile Result decompress_result{};
-    volatile Result write_result{};
+    std::atomic<Result> read_result{};
+    std::atomic<Result> decompress_result{};
+    std::atomic<Result> write_result{};
+
+    std::atomic_bool read_running{true};
+    std::atomic_bool decompress_running{true};
+    std::atomic_bool write_running{true};
 };
 
 struct Yati {
-    Yati(ui::ProgressBox*, std::shared_ptr<source::Base>);
+    Yati(ui::ProgressBox*, source::Base*);
     ~Yati();
 
-    Result Setup();
+    Result Setup(const ConfigOverride& override);
     Result InstallNca(std::span<TikCollection> tickets, NcaCollection& nca);
+    Result InstallNcaInternal(std::span<TikCollection> tickets, NcaCollection& nca);
     Result InstallCnmtNca(std::span<TikCollection> tickets, CnmtCollection& cnmt, const container::Collections& collections);
-    Result InstallControlNca(std::span<TikCollection> tickets, const CnmtCollection& cnmt, NcaCollection& nca);
 
     Result readFuncInternal(ThreadData* t);
     Result decompressFuncInternal(ThreadData* t);
     Result writeFuncInternal(ThreadData* t);
 
+    Result ParseTicketsIntoCollection(std::vector<TikCollection>& tickets, const container::Collections& collections, bool read_data);
+    Result GetLatestVersion(const CnmtCollection& cnmt, u32& version_out, bool& skip);
+    Result ShouldSkip(const CnmtCollection& cnmt, bool& skip);
+    Result ImportTickets(std::span<TikCollection> tickets);
+    Result RemoveInstalledNcas(const CnmtCollection& cnmt);
+    Result RegisterNcasAndPushRecord(const CnmtCollection& cnmt, u32 latest_version_num);
+
+
 // private:
     ui::ProgressBox* pbox{};
-    std::shared_ptr<source::Base> source{};
+    source::Base* source{};
 
     // for all content storages
     NcmContentStorage ncm_cs[2]{};
@@ -305,18 +366,16 @@ struct Yati {
     NcmContentMetaDatabase db{};
     NcmStorageId storage_id{};
 
-    Service es{};
-    Service ns_app{};
     std::unique_ptr<container::Base> container{};
     Config config{};
     keys::Keys keys{};
 };
 
-auto ThreadData::GetResults() -> Result {
-    R_UNLESS(!yati->pbox->ShouldExit(), Result_Cancelled);
-    R_TRY(read_result);
-    R_TRY(decompress_result);
-    R_TRY(write_result);
+auto ThreadData::GetResults() volatile -> Result {
+    R_TRY(yati->pbox->ShouldExitResult());
+    R_TRY(read_result.load());
+    R_TRY(decompress_result.load());
+    R_TRY(write_result.load());
     R_SUCCEED();
 }
 
@@ -333,40 +392,61 @@ void ThreadData::WakeAllThreads() {
 Result ThreadData::Read(void* buf, s64 size, u64* bytes_read) {
     size = std::min<s64>(size, nca->size - read_offset);
     const auto rc = yati->source->Read(buf, nca->offset + read_offset, size, bytes_read);
+    R_TRY(rc);
+
+    R_UNLESS(size == *bytes_read, Result_YatiInvalidNcaReadSize);
     read_offset += *bytes_read;
-    R_UNLESS(size == *bytes_read, Result_InvalidNcaReadSize);
     return rc;
 }
 
-auto isRightsIdValid(FsRightsId id) -> bool {
-    FsRightsId empty_id{};
-    return 0 != std::memcmp(std::addressof(id), std::addressof(empty_id), sizeof(id));
+auto GetTicketCollection(const nca::Header& header, std::span<TikCollection> tik) -> TikCollection* {
+    TikCollection* ticket{};
+
+    if (es::IsRightsIdValid(header.rights_id)) {
+        auto it = std::ranges::find_if(tik, [&header](auto& e){
+            return !std::memcmp(&header.rights_id, &e.rights_id, sizeof(e.rights_id));
+        });
+
+        if (it != tik.end()) {
+            it->required = true;
+            it->key_gen = header.GetKeyGeneration();
+            ticket = &(*it);
+        }
+    }
+
+    return ticket;
 }
 
-auto getKeyGenFromRightsId(FsRightsId id) -> u8 {
-    return id.c[sizeof(id) - 1];
+Result HasRequiredTicket(const nca::Header& header, TikCollection* ticket) {
+    if (es::IsRightsIdValid(header.rights_id)) {
+        log_write("looking for ticket %s\n", utils::hexIdToStr(header.rights_id).str);
+        R_UNLESS(ticket, Result_YatiTicketNotFound);
+        log_write("ticket found\n");
+    }
+    R_SUCCEED();
 }
 
-struct HashStr {
-    char str[0x21];
-};
-
-HashStr hexIdToStr(auto id) {
-    HashStr str{};
-    const auto id_lower = std::byteswap(*(u64*)id.c);
-    const auto id_upper = std::byteswap(*(u64*)(id.c + 0x8));
-    std::snprintf(str.str, 0x21, "%016lx%016lx", id_lower, id_upper);
-    return str;
+Result HasRequiredTicket(const nca::Header& header, std::span<TikCollection> tik) {
+    auto ticket = GetTicketCollection(header, tik);
+    return HasRequiredTicket(header, ticket);
 }
 
 // read thread reads all data from the source, it also handles
 // parsing ncz headers, sections and reading ncz blocks
 Result Yati::readFuncInternal(ThreadData* t) {
-    PageAlignedVector buf;
+    ON_SCOPE_EXIT( t->read_running = false; );
+
+    // the main buffer which data is read into.
+    std::vector<u8> buf;
+    // workaround ncz block reading ahead. if block isn't found, we usually
+    // would seek back to the offset, however this is not possible in stream
+    // mode, so we instead store the data to the temp buffer and pre-pend it.
+    std::vector<u8> temp_buf;
     buf.reserve(t->max_buffer_size);
+    temp_buf.reserve(t->max_buffer_size);
 
     while (t->read_offset < t->nca->size && R_SUCCEEDED(t->GetResults())) {
-        const auto buffer_offset = t->read_offset;
+        const auto buffer_offset = t->read_offset.load();
 
         // read more data
         s64 read_size = t->read_buffer_size;
@@ -374,10 +454,21 @@ Result Yati::readFuncInternal(ThreadData* t) {
             read_size = NCZ_SECTION_OFFSET;
         }
 
+        s64 buf_offset = 0;
+        if (!temp_buf.empty()) {
+            buf = temp_buf;
+            read_size -= temp_buf.size();
+            buf_offset = temp_buf.size();
+            temp_buf.clear();
+        }
+
         u64 bytes_read{};
-        buf.resize(read_size);
-        R_TRY(t->Read(buf.data(), read_size, std::addressof(bytes_read)));
-        auto buf_size = bytes_read;
+        buf.resize(buf_offset + read_size);
+        R_TRY(t->Read(buf.data() + buf_offset, read_size, std::addressof(bytes_read)));
+        auto buf_size = buf_offset + bytes_read;
+        if (!bytes_read) {
+            break;
+        }
 
         // read enough bytes for ncz, check magic
         if (t->read_offset == NCZ_SECTION_OFFSET) {
@@ -386,7 +477,7 @@ Result Yati::readFuncInternal(ThreadData* t) {
             std::memcpy(std::addressof(header), buf.data() + 0x4000, sizeof(header));
             if (header.magic == NCZ_SECTION_MAGIC) {
                 // validate section header.
-                R_UNLESS(header.total_sections, Result_InvalidNczSectionCount);
+                R_UNLESS(header.total_sections, Result_YatiInvalidNczSectionCount);
 
                 buf_size = 0x4000;
                 log_write("found ncz, total number of sections: %zu\n", header.total_sections);
@@ -394,23 +485,22 @@ Result Yati::readFuncInternal(ThreadData* t) {
                 R_TRY(t->Read(t->ncz_sections.data(), t->ncz_sections.size() * sizeof(ncz::Section), std::addressof(bytes_read)));
 
                 // check for ncz block header.
-                const auto read_off = t->read_offset;
                 R_TRY(t->Read(std::addressof(t->ncz_block_header), sizeof(t->ncz_block_header), std::addressof(bytes_read)));
                 if (t->ncz_block_header.magic != NCZ_BLOCK_MAGIC) {
-                    t->read_offset = read_off;
+                    // didn't find block, keep the data we just read in the temp buffer.
+                    temp_buf.resize(sizeof(t->ncz_block_header));
+                    std::memcpy(temp_buf.data(), std::addressof(t->ncz_block_header), temp_buf.size());
+                    log_write("storing temp data of size: %zu\n", temp_buf.size());
                 } else {
                     // validate block header.
-                    R_UNLESS(t->ncz_block_header.version == 0x2, Result_InvalidNczBlockVersion);
-                    R_UNLESS(t->ncz_block_header.type == 0x1, Result_InvalidNczBlockType);
-                    R_UNLESS(t->ncz_block_header.total_blocks, Result_InvalidNczBlockTotal);
-                    R_UNLESS(t->ncz_block_header.block_size_exponent >= 14 && t->ncz_block_header.block_size_exponent <= 32, Result_InvalidNczBlockSizeExponent);
+                    R_TRY(t->ncz_block_header.IsValid());
 
                     // read blocks (array of block sizes).
                     std::vector<ncz::Block> blocks(t->ncz_block_header.total_blocks);
                     R_TRY(t->Read(blocks.data(), blocks.size() * sizeof(ncz::Block), std::addressof(bytes_read)));
 
                     // calculate offsets for each block.
-                    auto block_offset = t->read_offset;
+                    auto block_offset = t->read_offset.load();
                     for (const auto& block : blocks) {
                         t->ncz_blocks.emplace_back(block_offset, block.size);
                         block_offset += block.size;
@@ -429,6 +519,8 @@ Result Yati::readFuncInternal(ThreadData* t) {
 // decompress thread handles decrypting / modifying the nca header, decompressing ncz
 // and calculating the running sha256.
 Result Yati::decompressFuncInternal(ThreadData* t) {
+    ON_SCOPE_EXIT( t->decompress_running = false; );
+
     // only used for ncz files.
     auto dctx = ZSTD_createDCtx();
     ON_SCOPE_EXIT(ZSTD_freeDCtx(dctx));
@@ -439,12 +531,12 @@ Result Yati::decompressFuncInternal(ThreadData* t) {
 
     s64 inflate_offset{};
     Aes128CtrContext ctx{};
-    PageAlignedVector inflate_buf{};
+    std::vector<u8> inflate_buf{};
     inflate_buf.reserve(t->max_buffer_size);
 
     s64 written{};
-    s64 decompress_buf_off{};
-    PageAlignedVector buf{};
+    s64 block_offset{};
+    std::vector<u8> buf{};
     buf.reserve(t->max_buffer_size);
 
     // encrypts the nca and passes the buffer to the write thread.
@@ -457,21 +549,23 @@ Result Yati::decompressFuncInternal(ThreadData* t) {
         // the remaining data.
         // rather that copying the entire vector to the write thread,
         // only copy (store) the remaining amount.
-        PageAlignedVector temp_vector{};
+        std::vector<u8> temp_vector{};
         if (size < inflate_offset) {
             temp_vector.resize(inflate_offset - size);
             std::memcpy(temp_vector.data(), inflate_buf.data() + size, temp_vector.size());
         }
 
         for (s64 off = 0; off < size;) {
-            // log_write("looking for section\n");
             if (!ncz_section || !ncz_section->InRange(written)) {
-                auto it = std::find_if(t->ncz_sections.cbegin(), t->ncz_sections.cend(), [written](auto& e){
+                log_write("[NCZ] looking for new section: %zu off: %zu size: %zu\n", written, off, size);
+                auto it = std::ranges::find_if(t->ncz_sections, [written](auto& e){
+                    log_write("\t[NCZ] checking offset: %zu size: %zu written: %zu\n", e.offset, e.size, written);
                     return e.InRange(written);
                 });
 
-                R_UNLESS(it != t->ncz_sections.cend(), Result_NczSectionNotFound);
+                R_UNLESS(it != t->ncz_sections.cend(), Result_YatiNczSectionNotFound);
                 ncz_section = &(*it);
+                log_write("[NCZ] found new section: %zu\n", written);
 
                 if (ncz_section->crypto_type >= nca::EncryptionType_AesCtr) {
                     const auto swp = std::byteswap(u64(written) >> 4);
@@ -498,7 +592,7 @@ Result Yati::decompressFuncInternal(ThreadData* t) {
 
         // restore remaining data to the swapped buffer.
         if (!temp_vector.empty()) {
-            log_write("storing data size: %zu\n", temp_vector.size());
+            log_write("[NCZ] storing data size: %zu\n", temp_vector.size());
             inflate_buf = temp_vector;
         }
 
@@ -506,7 +600,11 @@ Result Yati::decompressFuncInternal(ThreadData* t) {
     };
 
     while (t->decompress_offset < t->write_size && R_SUCCEEDED(t->GetResults())) {
+        s64 decompress_buf_off{};
         R_TRY(t->GetDecompressBuf(buf, decompress_buf_off));
+        if (buf.empty()) {
+            break;
+        }
 
         // do we have an nsz? if so, setup buffers.
         if (!is_ncz && !t->ncz_sections.empty()) {
@@ -518,11 +616,15 @@ Result Yati::decompressFuncInternal(ThreadData* t) {
         if (!is_ncz || !decompress_buf_off) {
             // check nca header
             if (!decompress_buf_off) {
-                nca::Header header{};
-                crypto::cryptoAes128Xts(buf.data(), std::addressof(header), keys.header_key, 0, 0x200, sizeof(header), false);
+                log_write("reading nca header\n");
+
                 log_write("verifying nca header magic\n");
-                R_UNLESS(header.magic == 0x3341434E, Result_InvalidNcaMagic);
+                nca::Header header{};
+                R_TRY(nca::DecryptHeader(buf.data(), keys, header));
                 log_write("nca magic is ok! type: %u\n", header.content_type);
+
+                // store the unmodified header.
+                t->nca->header = header;
 
                 if (!config.skip_rsa_header_fixed_key_verify) {
                     log_write("verifying nca fixed key\n");
@@ -533,56 +635,28 @@ Result Yati::decompressFuncInternal(ThreadData* t) {
                 }
 
                 t->write_size = header.size;
-                R_TRY(ncmContentStorageSetPlaceHolderSize(std::addressof(cs), std::addressof(t->nca->placeholder_id), header.size));
+                log_write("setting placeholder size: %zu\n", t->write_size.load());
+                R_TRY(ncmContentStorageSetPlaceHolderSize(std::addressof(cs), std::addressof(t->nca->placeholder_id), t->write_size));
 
-                if (header.distribution_type == nca::DistributionType_GameCard) {
+                if (!config.ignore_distribution_bit && header.distribution_type == nca::DistributionType_GameCard) {
                     header.distribution_type = nca::DistributionType_System;
                     t->nca->modified = true;
                 }
 
-                TikCollection* ticket = nullptr;
-                if (isRightsIdValid(header.rights_id)) {
-                    auto it = std::find_if(t->tik.begin(), t->tik.end(), [header](auto& e){
-                        return !std::memcmp(&header.rights_id, &e.rights_id, sizeof(e.rights_id));
-                    });
+                // try and get the ticket, if the nca requires it.
+                auto ticket = GetTicketCollection(header, t->tik);
+                R_TRY(HasRequiredTicket(header, ticket));
 
-                    R_UNLESS(it != t->tik.end(), Result_TicketNotFound);
-                    it->required = true;
-                    ticket = &(*it);
-                }
-
-                if ((config.convert_to_standard_crypto && isRightsIdValid(header.rights_id)) || config.lower_master_key) {
+                if ((config.convert_to_standard_crypto && ticket) || config.lower_master_key) {
                     t->nca->modified = true;
-                    u8 keak_generation;
+                    u8 keak_generation = 0;
 
-                    if (isRightsIdValid(header.rights_id)) {
-                        const auto key_gen = getKeyGenFromRightsId(header.rights_id);
-                        log_write("converting to standard crypto: 0x%X 0x%X\n", key_gen, header.key_gen);
+                    if (ticket) {
+                        const auto key_gen = header.GetKeyGeneration();
+                        log_write("converting to standard crypto: 0x%X 0x%X\n", key_gen, header.GetKeyGeneration());
 
-                        // fetch ticket data block.
-                        es::TicketData ticket_data;
-                        R_TRY(es::GetTicketData(ticket->ticket, std::addressof(ticket_data)));
-
-                        // validate that this indeed the correct ticket.
-                        R_UNLESS(!std::memcmp(std::addressof(header.rights_id), std::addressof(ticket_data.rights_id), sizeof(header.rights_id)), Result_InvalidTicketBadRightsId);
-
-                        // some scene releases use buggy software which set the master key
-                        // revision in the properties bitfield...lol, still happens in 2025.
-                        // to fix this, get mkey rev from the rights id
-                        // todo: verify this code.
-                        if (ticket_data.title_key_type == es::TicketTitleKeyType_Common) {
-                            if (!ticket_data.master_key_revision && ticket_data.master_key_revision != getKeyGenFromRightsId(ticket_data.rights_id) && ticket_data.properties_bitfield) {
-                                // get the actual mkey
-                                ticket_data.master_key_revision = getKeyGenFromRightsId(ticket_data.rights_id);
-                                // unset the properties
-                                ticket_data.properties_bitfield = 0;
-                            }
-                        }
-
-                        // decrypt title key.
                         keys::KeyEntry title_key;
-                        R_TRY(es::GetTitleKey(title_key, ticket_data, keys));
-                        R_TRY(es::DecryptTitleKey(title_key, key_gen, keys));
+                        R_TRY(es::GetTitleKeyDecrypted(ticket->ticket, header.rights_id, key_gen, keys, title_key));
 
                         std::memset(header.key_area, 0, sizeof(header.key_area));
                         std::memcpy(&header.key_area[0x2], &title_key, sizeof(title_key));
@@ -591,10 +665,6 @@ Result Yati::decompressFuncInternal(ThreadData* t) {
                         ticket->required = false;
                     } else if (config.lower_master_key) {
                         R_TRY(nca::DecryptKeak(keys, header));
-                    }
-
-                    if (config.lower_master_key) {
-                        keak_generation = 0;
                     }
 
                     R_TRY(nca::EncryptKeak(keys, header, keak_generation));
@@ -618,33 +688,39 @@ Result Yati::decompressFuncInternal(ThreadData* t) {
                 // todo: blocks need to use read offset, as the offset + size is compressed range.
                 if (t->ncz_blocks.size()) {
                     if (!ncz_block || !ncz_block->InRange(decompress_buf_off)) {
-                        auto it = std::find_if(t->ncz_blocks.cbegin(), t->ncz_blocks.cend(), [decompress_buf_off](auto& e){
+                        block_offset = 0;
+                        log_write("[NCZ] looking for new block: %zu\n", decompress_buf_off);
+                        auto it = std::ranges::find_if(t->ncz_blocks, [decompress_buf_off](auto& e){
                             return e.InRange(decompress_buf_off);
                         });
 
-                        R_UNLESS(it != t->ncz_blocks.cend(), Result_NczBlockNotFound);
-                        // log_write("looking found block\n");
+                        R_UNLESS(it != t->ncz_blocks.cend(), Result_YatiNczBlockNotFound);
+                        log_write("[NCZ] found new block: %zu off: %zd size: %zd\n", decompress_buf_off, it->offset, it->size);
                         ncz_block = &(*it);
                     }
 
                     // https://github.com/nicoboss/nsz/issues/79
-                    auto decompressedBlockSize = 1 << t->ncz_block_header.block_size_exponent;
+                    auto decompressedBlockSize = 1UL << t->ncz_block_header.block_size_exponent;
                     // special handling for the last block to check it's actually compressed
                     if (ncz_block->offset == t->ncz_blocks.back().offset) {
-                        log_write("last block special handling\n");
-                        decompressedBlockSize = t->ncz_block_header.decompressed_size % decompressedBlockSize;
+                        log_write("[NCZ] last block special handling\n");
+                        // https://github.com/nicoboss/nsz/issues/210
+                        const auto remainder = t->ncz_block_header.decompressed_size % decompressedBlockSize;
+                        if (remainder) {
+                            decompressedBlockSize = remainder;
+                        }
                     }
 
                     // check if this block is compressed.
                     compressed = ncz_block->size < decompressedBlockSize;
 
                     // clip read size as blocks can be up to 32GB in size!
-                    const auto size = std::min<u64>(buf.size() - buf_off, ncz_block->size);
-                    buffer = {buf.data() + buf_off, size};
+                    const auto size = std::min<u64>(buffer.size(), ncz_block->size - block_offset);
+                    buffer = buffer.subspan(0, size);
                 }
 
                 if (compressed) {
-                    // log_write("COMPRESSED block\n");
+                    log_write("[NCZ] COMPRESSED block\n");
                     ZSTD_inBuffer input = { buffer.data(), buffer.size(), 0 };
                     while (input.pos < input.size) {
                         R_TRY(t->GetResults());
@@ -652,12 +728,15 @@ Result Yati::decompressFuncInternal(ThreadData* t) {
                         inflate_buf.resize(inflate_offset + chunk_size);
                         ZSTD_outBuffer output = { inflate_buf.data() + inflate_offset, chunk_size, 0 };
                         const auto res = ZSTD_decompressStream(dctx, std::addressof(output), std::addressof(input));
-                        R_UNLESS(!ZSTD_isError(res), Result_InvalidNczZstdError);
+                        if (ZSTD_isError(res)) {
+                            log_write("[NCZ] ZSTD_decompressStream() pos: %zu size: %zu res: %zd msg: %s\n", input.pos, input.size, res, ZSTD_getErrorName(res));
+                        }
+                        R_UNLESS(!ZSTD_isError(res), Result_YatiInvalidNczZstdError);
 
                         t->decompress_offset += output.pos;
                         inflate_offset += output.pos;
                         if (inflate_offset >= INFLATE_BUFFER_MAX) {
-                            // log_write("flushing compressed data: %zd vs %zd diff: %zd\n", inflate_offset, INFLATE_BUFFER_MAX, inflate_offset - INFLATE_BUFFER_MAX);
+                            log_write("[NCZ] flushing compressed data: %zd vs %zd diff: %zd\n", inflate_offset, INFLATE_BUFFER_MAX, inflate_offset - INFLATE_BUFFER_MAX);
                             R_TRY(ncz_flush(INFLATE_BUFFER_MAX));
                         }
                     }
@@ -668,13 +747,14 @@ Result Yati::decompressFuncInternal(ThreadData* t) {
                     t->decompress_offset += buffer.size();
                     inflate_offset += buffer.size();
                     if (inflate_offset >= INFLATE_BUFFER_MAX) {
-                        // log_write("flushing copy data\n");
+                        log_write("[NCZ] flushing copy data\n");
                         R_TRY(ncz_flush(INFLATE_BUFFER_MAX));
                     }
                 }
 
                 buf_off += buffer.size();
                 decompress_buf_off += buffer.size();
+                block_offset += buffer.size();
             }
         }
     }
@@ -695,14 +775,35 @@ Result Yati::decompressFuncInternal(ThreadData* t) {
 
 // write thread writes data to the nca placeholder.
 Result Yati::writeFuncInternal(ThreadData* t) {
-    PageAlignedVector buf;
+    ON_SCOPE_EXIT( t->write_running = false; );
+
+    std::vector<u8> buf;
     buf.reserve(t->max_buffer_size);
+    const auto is_file_based_emummc = App::IsFileBaseEmummc();
 
     while (t->write_offset < t->write_size && R_SUCCEEDED(t->GetResults())) {
         s64 dummy_off;
         R_TRY(t->GetWriteBuf(buf, dummy_off));
-        R_TRY(ncmContentStorageWritePlaceHolder(std::addressof(cs), std::addressof(t->nca->placeholder_id), t->write_offset, buf.data(), buf.size()));
-        t->write_offset += buf.size();
+        if (buf.empty()) {
+            break;
+        }
+
+        s64 off{};
+        while (off < buf.size() && t->write_offset < t->write_size && R_SUCCEEDED(t->GetResults())) {
+            const auto wsize = std::min<s64>(t->read_buffer_size, buf.size() - off);
+            R_TRY(ncmContentStorageWritePlaceHolder(std::addressof(cs), std::addressof(t->nca->placeholder_id), t->write_offset, buf.data() + off, wsize));
+
+            off += wsize;
+            t->write_offset += wsize;
+            ueventSignal(t->GetProgressEvent());
+
+            // todo: check how much time elapsed and sleep the diff
+            // rather than always sleeping a fixed amount.
+            // ie, writing a small buffer (nca header) should not sleep the full 2 ms.
+            if (is_file_based_emummc) {
+                svcSleepThread(2e+6); // 2ms
+            }
+        }
     }
 
     log_write("finished write thread!\n");
@@ -711,20 +812,20 @@ Result Yati::writeFuncInternal(ThreadData* t) {
 
 void readFunc(void* d) {
     auto t = static_cast<ThreadData*>(d);
-    t->read_result = t->yati->readFuncInternal(t);
+    t->SetReadResult(t->yati->readFuncInternal(t));
     log_write("read thread returned now\n");
 }
 
 void decompressFunc(void* d) {
     log_write("hello decomp thread func\n");
     auto t = static_cast<ThreadData*>(d);
-    t->decompress_result = t->yati->decompressFuncInternal(t);
+    t->SetDecompressResult(t->yati->decompressFuncInternal(t));
     log_write("decompress thread returned now\n");
 }
 
 void writeFunc(void* d) {
     auto t = static_cast<ThreadData*>(d);
-    t->write_result = t->yati->writeFuncInternal(t);
+    t->SetWriteResult(t->yati->writeFuncInternal(t));
     log_write("write thread returned now\n");
 }
 
@@ -760,49 +861,50 @@ struct BufHelper {
     u64 offset{};
 };
 
-Yati::Yati(ui::ProgressBox* _pbox, std::shared_ptr<source::Base> _source) : pbox{_pbox}, source{_source} {
-    appletSetMediaPlaybackState(true);
+Yati::Yati(ui::ProgressBox* _pbox, source::Base* _source) : pbox{_pbox}, source{_source} {
+    App::SetAutoSleepDisabled(true);
 }
 
 Yati::~Yati() {
     splCryptoExit();
-    serviceClose(std::addressof(ns_app));
-    nsExit();
+    ns::Exit();
+    es::Exit();
 
     for (size_t i = 0; i < std::size(NCM_STORAGE_IDS); i++) {
         ncmContentMetaDatabaseClose(std::addressof(ncm_db[i]));
         ncmContentStorageClose(std::addressof(ncm_cs[i]));
     }
 
-    serviceClose(std::addressof(es));
-    appletSetMediaPlaybackState(false);
+    App::SetAutoSleepDisabled(false);
+
+    // force update the game menu, as we may have installed a game.
+    ui::menu::game::SignalChange();
 }
 
-Result Yati::Setup() {
-    config.sd_card_install = App::GetApp()->m_install_sd.Get();
+Result Yati::Setup(const ConfigOverride& override) {
+    config.sd_card_install = override.sd_card_install.value_or(App::GetApp()->m_install_sd.Get());
     config.allow_downgrade = App::GetApp()->m_allow_downgrade.Get();
     config.skip_if_already_installed = App::GetApp()->m_skip_if_already_installed.Get();
     config.ticket_only = App::GetApp()->m_ticket_only.Get();
-    config.patch_ticket = App::GetApp()->m_patch_ticket.Get();
     config.skip_base = App::GetApp()->m_skip_base.Get();
     config.skip_patch = App::GetApp()->m_skip_patch.Get();
     config.skip_addon = App::GetApp()->m_skip_addon.Get();
     config.skip_data_patch = App::GetApp()->m_skip_data_patch.Get();
     config.skip_ticket = App::GetApp()->m_skip_ticket.Get();
-    config.skip_nca_hash_verify = App::GetApp()->m_skip_nca_hash_verify.Get();
-    config.skip_rsa_header_fixed_key_verify = App::GetApp()->m_skip_rsa_header_fixed_key_verify.Get();
-    config.skip_rsa_npdm_fixed_key_verify = App::GetApp()->m_skip_rsa_npdm_fixed_key_verify.Get();
-    config.ignore_distribution_bit = App::GetApp()->m_ignore_distribution_bit.Get();
-    config.convert_to_standard_crypto = App::GetApp()->m_convert_to_standard_crypto.Get();
-    config.lower_master_key = App::GetApp()->m_lower_master_key.Get();
-    config.lower_system_version = App::GetApp()->m_lower_system_version.Get();
+    config.skip_nca_hash_verify = override.skip_nca_hash_verify.value_or(App::GetApp()->m_skip_nca_hash_verify.Get());
+    config.skip_rsa_header_fixed_key_verify = override.skip_rsa_header_fixed_key_verify.value_or(App::GetApp()->m_skip_rsa_header_fixed_key_verify.Get());
+    config.skip_rsa_npdm_fixed_key_verify = override.skip_rsa_npdm_fixed_key_verify.value_or(App::GetApp()->m_skip_rsa_npdm_fixed_key_verify.Get());
+    config.ignore_distribution_bit = override.ignore_distribution_bit.value_or(App::GetApp()->m_ignore_distribution_bit.Get());
+    config.convert_to_common_ticket = override.convert_to_common_ticket.value_or(App::GetApp()->m_convert_to_common_ticket.Get());
+    config.convert_to_standard_crypto = override.convert_to_standard_crypto.value_or(App::GetApp()->m_convert_to_standard_crypto.Get());
+    config.lower_master_key = override.lower_master_key.value_or(App::GetApp()->m_lower_master_key.Get());
+    config.lower_system_version = override.lower_system_version.value_or(App::GetApp()->m_lower_system_version.Get());
     storage_id = config.sd_card_install ? NcmStorageId_SdCard : NcmStorageId_BuiltInUser;
 
     R_TRY(source->GetOpenResult());
     R_TRY(splCryptoInitialize());
-    R_TRY(nsInitialize());
-    R_TRY(nsGetApplicationManagerInterface(std::addressof(ns_app)));
-    R_TRY(smGetService(std::addressof(es), "es"));
+    R_TRY(ns::Initialize());
+    R_TRY(es::Initialize());
 
     for (size_t i = 0; i < std::size(NCM_STORAGE_IDS); i++) {
         R_TRY(ncmOpenContentMetaDatabase(std::addressof(ncm_db[i]), NCM_STORAGE_IDS[i]));
@@ -816,10 +918,19 @@ Result Yati::Setup() {
     R_SUCCEED();
 }
 
-Result Yati::InstallNca(std::span<TikCollection> tickets, NcaCollection& nca) {
-    log_write("in install nca\n");
-    pbox->NewTransfer(nca.name);
-    keys::parse_hex_key(std::addressof(nca.content_id), nca.name.c_str());
+Result Yati::InstallNcaInternal(std::span<TikCollection> tickets, NcaCollection& nca) {
+    if (config.skip_if_already_installed || config.ticket_only) {
+        R_TRY(ncmContentStorageHas(std::addressof(cs), std::addressof(nca.skipped), std::addressof(nca.content_id)));
+        if (nca.skipped) {
+            log_write("\tskipped nca as it's already installed ncmContentStorageHas()\n");
+            R_TRY(ncmContentStorageReadContentIdFile(std::addressof(cs), std::addressof(nca.header), sizeof(nca.header), std::addressof(nca.content_id), 0));
+            crypto::cryptoAes128Xts(std::addressof(nca.header), std::addressof(nca.header), keys.header_key, 0, 0x200, sizeof(nca.header), false);
+
+            R_TRY(HasRequiredTicket(nca.header, tickets));
+            R_SUCCEED();
+        }
+    }
+
     log_write("generateing placeholder\n");
     R_TRY(ncmContentStorageGeneratePlaceHolderId(std::addressof(cs), std::addressof(nca.placeholder_id)));
     log_write("creating placeholder\n");
@@ -836,15 +947,15 @@ Result Yati::InstallNca(std::span<TikCollection> tickets, NcaCollection& nca) {
     // #define WRITE_THREAD_CORE 2
 
     Thread t_read{};
-    R_TRY(threadCreate(&t_read, readFunc, std::addressof(t_data), nullptr, 1024*64, 0x20, READ_THREAD_CORE));
+    R_TRY(utils::CreateThread(&t_read, readFunc, std::addressof(t_data), 1024*64));
     ON_SCOPE_EXIT(threadClose(&t_read));
 
     Thread t_decompress{};
-    R_TRY(threadCreate(&t_decompress, decompressFunc, std::addressof(t_data), nullptr, 1024*64, 0x20, DECOMPRESS_THREAD_CORE));
+    R_TRY(utils::CreateThread(&t_decompress, decompressFunc, std::addressof(t_data), 1024*64));
     ON_SCOPE_EXIT(threadClose(&t_decompress));
 
     Thread t_write{};
-    R_TRY(threadCreate(&t_write, writeFunc, std::addressof(t_data), nullptr, 1024*64, 0x20, WRITE_THREAD_CORE));
+    R_TRY(utils::CreateThread(&t_write, writeFunc, std::addressof(t_data), 1024*64));
     ON_SCOPE_EXIT(threadClose(&t_write));
 
     log_write("starting threads\n");
@@ -857,14 +968,26 @@ Result Yati::InstallNca(std::span<TikCollection> tickets, NcaCollection& nca) {
     R_TRY(threadStart(std::addressof(t_write)));
     ON_SCOPE_EXIT(threadWaitForExit(std::addressof(t_write)));
 
-    while (t_data.write_offset != t_data.write_size && R_SUCCEEDED(t_data.GetResults())) {
-        pbox->UpdateTransfer(t_data.write_offset, t_data.write_size);
-        svcSleepThread(1e+6);
+    const auto waiter_progress = waiterForUEvent(t_data.GetProgressEvent());
+    const auto waiter_cancel = waiterForUEvent(pbox->GetCancelEvent());
+    const auto waiter_done = waiterForUEvent(t_data.GetDoneEvent());
+
+    for (;;) {
+        s32 idx;
+        if (R_FAILED(waitMulti(&idx, UINT64_MAX, waiter_progress, waiter_cancel, waiter_done))) {
+            break;
+        }
+
+        if (!idx) {
+            pbox->UpdateTransfer(t_data.GetWriteOffset(), t_data.GetWriteSize());
+        } else {
+            break;
+        }
     }
 
     // wait for all threads to close.
     log_write("waiting for threads to close\n");
-    for (;;) {
+    while (t_data.IsAnyRunning()) {
         t_data.WakeAllThreads();
         pbox->Yield();
 
@@ -890,12 +1013,11 @@ Result Yati::InstallNca(std::span<TikCollection> tickets, NcaCollection& nca) {
     NcmContentId content_id{};
     std::memcpy(std::addressof(content_id), nca.hash, sizeof(content_id));
 
-    log_write("old id: %s new id: %s\n", hexIdToStr(nca.content_id).str, hexIdToStr(content_id).str);
-    log_write("doing register: %s\n", nca.name.c_str());
+    log_write("old id: %s new id: %s\n", utils::hexIdToStr(nca.content_id).str, utils::hexIdToStr(content_id).str);
     if (!config.skip_nca_hash_verify && !nca.modified) {
         if (std::memcmp(&nca.content_id, nca.hash, sizeof(nca.content_id))) {
             log_write("nca hash is invalid!!!!\n");
-            R_UNLESS(!std::memcmp(&nca.content_id, nca.hash, sizeof(nca.content_id)), Result_InvalidNcaSha256);
+            R_UNLESS(!std::memcmp(&nca.content_id, nca.hash, sizeof(nca.content_id)), Result_YatiInvalidNcaSha256);
         } else {
             log_write("nca hash is valid!\n");
         }
@@ -906,67 +1028,73 @@ Result Yati::InstallNca(std::span<TikCollection> tickets, NcaCollection& nca) {
     R_SUCCEED();
 }
 
+Result Yati::InstallNca(std::span<TikCollection> tickets, NcaCollection& nca) {
+    log_write("in install nca\n");
+    pbox->NewTransfer(nca.name);
+    keys::parse_hex_key(std::addressof(nca.content_id), nca.name.c_str());
+
+    R_TRY(InstallNcaInternal(tickets, nca));
+
+    fs::FsPath path;
+    if (nca.skipped) {
+        R_TRY(ncmContentStorageGetPath(std::addressof(cs), path, sizeof(path), std::addressof(nca.content_id)));
+    } else {
+        R_TRY(ncmContentStorageFlushPlaceHolder(std::addressof(cs)));
+        R_TRY(ncmContentStorageGetPlaceHolderPath(std::addressof(cs), path, sizeof(path), std::addressof(nca.placeholder_id)));
+    }
+
+    if (nca.header.content_type == nca::ContentType_Program) {
+        // todo: verify npdm key.
+    } else if (nca.header.content_type == nca::ContentType_Control) {
+        NacpLanguageEntry entry;
+        std::vector<u8> icon;
+        // this may fail if tickets aren't installed and the nca uses title key crypto.
+        if (R_SUCCEEDED(nca::ParseControl(path, nca.header.program_id, &entry, sizeof(entry), &icon))) {
+            pbox->SetTitle(entry.name).SetImageData(icon);
+        }
+    }
+
+    R_SUCCEED();
+}
+
 Result Yati::InstallCnmtNca(std::span<TikCollection> tickets, CnmtCollection& cnmt, const container::Collections& collections) {
     R_TRY(InstallNca(tickets, cnmt));
 
     fs::FsPath path;
-    R_TRY(ncmContentStorageFlushPlaceHolder(std::addressof(cs)));
-    R_TRY(ncmContentStorageGetPlaceHolderPath(std::addressof(cs), path, sizeof(path), std::addressof(cnmt.placeholder_id)));
+    if (cnmt.skipped) {
+        R_TRY(ncmContentStorageGetPath(std::addressof(cs), path, sizeof(path), std::addressof(cnmt.content_id)));
+    } else {
+        R_TRY(ncmContentStorageFlushPlaceHolder(std::addressof(cs)));
+        R_TRY(ncmContentStorageGetPlaceHolderPath(std::addressof(cs), path, sizeof(path), std::addressof(cnmt.placeholder_id)));
+    }
 
-    FsFileSystem fs;
-    R_TRY(fsOpenFileSystem(std::addressof(fs), FsFileSystemType_ContentMeta, path));
-    ON_SCOPE_EXIT(fsFsClose(std::addressof(fs)));
-
-    FsDir dir;
-    R_TRY(fsFsOpenDirectory(std::addressof(fs), fs::FsPath{"/"}, FsDirOpenMode_ReadFiles, std::addressof(dir)));
-    ON_SCOPE_EXIT(fsDirClose(std::addressof(dir)));
-
-    s64 total_entries;
-    FsDirectoryEntry buf;
-    R_TRY(fsDirRead(std::addressof(dir), std::addressof(total_entries), 1, std::addressof(buf)));
-
-    FsFile file;
-    R_TRY(fsFsOpenFile(std::addressof(fs), fs::AppendPath("/", buf.name), FsOpenMode_Read, std::addressof(file)));
-    ON_SCOPE_EXIT(fsFileClose(std::addressof(file)));
-
-    s64 offset{};
-    u64 bytes_read;
     ncm::PackagedContentMeta header;
-    R_TRY(fsFileRead(std::addressof(file), offset, std::addressof(header), sizeof(header), 0, std::addressof(bytes_read)));
-    offset += bytes_read;
+    std::vector<NcmPackagedContentInfo> infos;
+    R_TRY(nca::ParseCnmt(path, cnmt.header.program_id, header, cnmt.extended_header, infos));
 
-    // read extended header
-    cnmt.extended_header.resize(header.meta_header.extended_header_size);
-    R_TRY(fsFileRead(std::addressof(file), offset, cnmt.extended_header.data(), cnmt.extended_header.size(), 0, std::addressof(bytes_read)));
-    offset += bytes_read;
-
-    // read infos.
-    std::vector<NcmPackagedContentInfo> infos(header.meta_header.content_count);
-    R_TRY(fsFileRead(std::addressof(file), offset, infos.data(), infos.size() * sizeof(NcmPackagedContentInfo), 0, std::addressof(bytes_read)));
-    offset += bytes_read;
-
-    for (const auto& info : infos) {
-        if (info.info.content_type == NcmContentType_DeltaFragment) {
+    for (const auto& packed_info : infos) {
+        const auto& info = packed_info.info;
+        if (info.content_type == NcmContentType_DeltaFragment) {
             continue;
         }
 
-        const auto str = hexIdToStr(info.info.content_id);
-        const auto it = std::find_if(collections.cbegin(), collections.cend(), [str](auto& e){
+        const auto str = utils::hexIdToStr(info.content_id);
+        const auto it = std::ranges::find_if(collections, [&str](auto& e){
             return e.name.find(str.str) != e.name.npos;
         });
 
-        R_UNLESS(it != collections.cend(), Result_NcaNotFound);
+        R_UNLESS(it != collections.cend(), Result_YatiNcaNotFound);
 
         log_write("found: %s\n", str.str);
-        cnmt.infos.emplace_back(info);
+        cnmt.infos.emplace_back(packed_info);
         auto& nca = cnmt.ncas.emplace_back(*it);
-        nca.type = info.info.content_type;
+        nca.type = info.content_type;
     }
 
     // update header
-    cnmt.header = header.meta_header;
-    cnmt.header.content_count = cnmt.infos.size() + 1;
-    cnmt.header.storage_id = 0;
+    cnmt.meta_header = header.meta_header;
+    cnmt.meta_header.content_count = cnmt.infos.size() + 1;
+    cnmt.meta_header.storage_id = 0;
 
     cnmt.key.id = header.title_id;
     cnmt.key.version = header.title_version;
@@ -995,68 +1123,268 @@ Result Yati::InstallCnmtNca(std::span<TikCollection> tickets, CnmtCollection& cn
         return lhs.type > rhs.type;
     };
 
-    std::sort(cnmt.ncas.begin(), cnmt.ncas.end(), sorter);
+    std::ranges::sort(cnmt.ncas, sorter);
 
     log_write("found all cnmts\n");
     R_SUCCEED();
 }
 
-Result Yati::InstallControlNca(std::span<TikCollection> tickets, const CnmtCollection& cnmt, NcaCollection& nca) {
-    R_TRY(InstallNca(tickets, nca));
-
-    fs::FsPath path;
-    R_TRY(ncmContentStorageFlushPlaceHolder(std::addressof(cs)));
-    R_TRY(ncmContentStorageGetPlaceHolderPath(std::addressof(cs), path, sizeof(path), std::addressof(nca.placeholder_id)));
-
-    log_write("got control path: %s\n", path.s);
-    FsFileSystem fs;
-    R_TRY(fsOpenFileSystemWithId(std::addressof(fs), ncm::GetAppId(cnmt.key), FsFileSystemType_ContentControl, path, FsContentAttributes_All));
-    ON_SCOPE_EXIT(fsFsClose(std::addressof(fs)));
-    log_write("opened control path fs: %s\n", path.s);
-
-    FsFile file;
-    R_TRY(fsFsOpenFile(std::addressof(fs), fs::FsPath{"/control.nacp"}, FsOpenMode_Read, std::addressof(file)));
-    ON_SCOPE_EXIT(fsFileClose(std::addressof(file)));
-    log_write("got control path file: %s\n", path.s);
-
-    NacpLanguageEntry entry;
-    u64 bytes_read;
-    R_TRY(fsFileRead(&file, 0, &entry, sizeof(entry), 0, &bytes_read));
-    pbox->SetTitle("Installing "_i18n + entry.name);
-
-    R_SUCCEED();
-}
-
-Result InstallInternal(ui::ProgressBox* pbox, std::shared_ptr<source::Base> source, const container::Collections& collections) {
-    auto yati = std::make_unique<Yati>(pbox, source);
-    R_TRY(yati->Setup());
-
-    std::vector<TikCollection> tickets{};
+Result Yati::ParseTicketsIntoCollection(std::vector<TikCollection>& tickets, const container::Collections& collections, bool read_data) {
     for (const auto& collection : collections) {
         if (collection.name.ends_with(".tik")) {
             TikCollection entry{};
             keys::parse_hex_key(entry.rights_id.c, collection.name.c_str());
             const auto str = collection.name.substr(0, collection.name.length() - 4) + ".cert";
 
-            const auto cert = std::find_if(collections.cbegin(), collections.cend(), [str](auto& e){
+            const auto cert = std::ranges::find_if(collections, [&str](auto& e){
                 return e.name.find(str) != e.name.npos;
             });
 
-            R_UNLESS(cert != collections.cend(), Result_CertNotFound);
+            R_UNLESS(cert != collections.cend(), Result_YatiCertNotFound);
             entry.ticket.resize(collection.size);
             entry.cert.resize(cert->size);
 
-            u64 bytes_read;
-            R_TRY(source->Read(entry.ticket.data(), collection.offset, entry.ticket.size(), &bytes_read));
-            R_TRY(source->Read(entry.cert.data(), cert->offset, entry.cert.size(), &bytes_read));
+            // only supported on non-stream installs.
+            if (read_data) {
+                u64 bytes_read;
+                R_TRY(source->Read(entry.ticket.data(), collection.offset, entry.ticket.size(), &bytes_read));
+                R_TRY(source->Read(entry.cert.data(), cert->offset, entry.cert.size(), &bytes_read));
+            }
+
             tickets.emplace_back(entry);
         }
     }
 
+    R_SUCCEED();
+}
+
+Result Yati::GetLatestVersion(const CnmtCollection& cnmt, u32& version_out, bool& skip) {
+    const auto app_id = ncm::GetAppId(cnmt.key);
+    version_out = cnmt.key.version;
+
+    for (auto& db : ncm_db) {
+        s32 db_list_total;
+        s32 db_list_count;
+        std::vector<NcmContentMetaKey> keys(1);
+        if (R_SUCCEEDED(ncmContentMetaDatabaseList(std::addressof(db), std::addressof(db_list_total), std::addressof(db_list_count), keys.data(), keys.size(), NcmContentMetaType_Unknown, app_id, 0, UINT64_MAX, NcmContentInstallType_Full))) {
+            if (db_list_total != keys.size()) {
+                keys.resize(db_list_total);
+                if (keys.size()) {
+                    R_TRY(ncmContentMetaDatabaseList(std::addressof(db), std::addressof(db_list_total), std::addressof(db_list_count), keys.data(), keys.size(), NcmContentMetaType_Unknown, app_id, 0, UINT64_MAX, NcmContentInstallType_Full));
+                }
+            }
+
+            for (auto& key : keys) {
+                log_write("found record: %016lX type: %u version: %u\n", key.id, key.type, key.version);
+
+                if (key.id == cnmt.key.id && cnmt.key.version == key.version && config.skip_if_already_installed) {
+                    log_write("skipping as already installed\n");
+                    skip = true;
+                }
+
+                // check if we are downgrading
+                if (cnmt.key.type == NcmContentMetaType_Patch) {
+                    if (cnmt.key.type == key.type && cnmt.key.version < key.version && !config.allow_downgrade) {
+                        log_write("skipping due to it being lower\n");
+                        skip = true;
+                    }
+                } else {
+                    version_out = std::max(version_out, key.version);
+                }
+            }
+        }
+    }
+
+    R_SUCCEED();
+}
+
+Result Yati::ShouldSkip(const CnmtCollection& cnmt, bool& skip) {
+    if (!skip && config.skip_if_already_installed) {
+        bool has;
+        R_TRY(ncmContentMetaDatabaseHas(std::addressof(db), std::addressof(has), std::addressof(cnmt.key)));
+        if (has) {
+            log_write("\tskipping: [ncmContentMetaDatabaseHas()]\n");
+            skip = true;
+        }
+    }
+
+    // skip invalid types
+    if (!skip) {
+        if (!(cnmt.key.type & 0x80)) {
+            log_write("\tskipping: invalid: %u\n", cnmt.key.type);
+            skip = true;
+        } else if (config.skip_base && cnmt.key.type == NcmContentMetaType_Application) {
+            log_write("\tskipping: [NcmContentMetaType_Application]\n");
+            skip = true;
+        } else if (config.skip_patch && cnmt.key.type == NcmContentMetaType_Patch) {
+            log_write("\tskipping: [NcmContentMetaType_Application]\n");
+            skip = true;
+        } else if (config.skip_addon && cnmt.key.type == NcmContentMetaType_AddOnContent) {
+            log_write("\tskipping: [NcmContentMetaType_AddOnContent]\n");
+            skip = true;
+        } else if (config.skip_data_patch && cnmt.key.type == NcmContentMetaType_DataPatch) {
+            log_write("\tskipping: [NcmContentMetaType_DataPatch]\n");
+            skip = true;
+        }
+    }
+
+    R_SUCCEED();
+}
+
+Result Yati::ImportTickets(std::span<TikCollection> tickets) {
+    for (auto& ticket : tickets) {
+        if (ticket.required || config.ticket_only) {
+            if (config.skip_ticket) {
+                log_write("WARNING: skipping ticket install, but it's required!\n");
+            } else {
+                if (!ticket.patched) {
+                    log_write("patching ticket\n");
+                    R_TRY(es::PatchTicket(ticket.ticket, ticket.cert, ticket.key_gen, keys, config.convert_to_common_ticket));
+                    ticket.patched = true;
+                }
+
+                log_write("installing ticket\n");
+                R_TRY(es::ImportTicket(ticket.ticket.data(), ticket.ticket.size(), ticket.cert.data(), ticket.cert.size()));
+                ticket.required = false;
+            }
+        }
+    }
+
+    R_SUCCEED();
+}
+
+Result Yati::RemoveInstalledNcas(const CnmtCollection& cnmt) {
+    const auto app_id = ncm::GetAppId(cnmt.key);
+
+    // remove current entries (if any).
+    s32 db_list_total;
+    s32 db_list_count;
+    u64 id_min = cnmt.key.id;
+    u64 id_max = cnmt.key.id;
+
+    // if installing a patch, remove all previously installed patches.
+    if (cnmt.key.type == NcmContentMetaType_Patch) {
+        id_min = 0;
+        id_max = UINT64_MAX;
+    }
+
+    log_write("listing keys\n");
+    for (size_t i = 0; i < std::size(NCM_STORAGE_IDS); i++) {
+        auto& cs = ncm_cs[i];
+        auto& db = ncm_db[i];
+
+        std::vector<NcmContentMetaKey> keys(1);
+        R_TRY(ncmContentMetaDatabaseList(std::addressof(db), std::addressof(db_list_total), std::addressof(db_list_count), keys.data(), keys.size(), static_cast<NcmContentMetaType>(cnmt.key.type), app_id, id_min, id_max, NcmContentInstallType_Full));
+
+        if (db_list_total != keys.size()) {
+            keys.resize(db_list_total);
+            if (keys.size()) {
+                R_TRY(ncmContentMetaDatabaseList(std::addressof(db), std::addressof(db_list_total), std::addressof(db_list_count), keys.data(), keys.size(), static_cast<NcmContentMetaType>(cnmt.key.type), app_id, id_min, id_max, NcmContentInstallType_Full));
+            }
+        }
+
+        for (const auto& key : keys) {
+            log_write("found key: 0x%016lX type: %u version: %u\n", key.id, key.type, key.version);
+            NcmContentMetaHeader header;
+            u64 out_size;
+            log_write("trying to get from db\n");
+            R_TRY(ncmContentMetaDatabaseGet(std::addressof(db), std::addressof(key), std::addressof(out_size), std::addressof(header), sizeof(header)));
+            R_UNLESS(out_size == sizeof(header), Result_YatiNcmDbCorruptHeader);
+            log_write("trying to list infos\n");
+
+            std::vector<NcmContentInfo> infos(header.content_count);
+            s32 content_info_out;
+            R_TRY(ncmContentMetaDatabaseListContentInfo(std::addressof(db), std::addressof(content_info_out), infos.data(), infos.size(), std::addressof(key), 0));
+            R_UNLESS(content_info_out == infos.size(), Result_YatiNcmDbCorruptInfos);
+            log_write("size matches\n");
+
+            for (const auto& info : infos) {
+                const auto it = std::ranges::find_if(cnmt.ncas, [&info](auto& e){
+                    return !std::memcmp(&e.content_id, &info.content_id, sizeof(e.content_id));
+                });
+
+                // don't delete the nca if we skipped the install.
+                if ((it != cnmt.ncas.cend() && it->skipped) || (!std::memcmp(&cnmt.content_id, &info.content_id, sizeof(cnmt.content_id)) && cnmt.skipped)) {
+                    continue;
+                }
+
+                R_TRY(ncm::Delete(std::addressof(cs), std::addressof(info.content_id)));
+            }
+
+            log_write("trying to remove it\n");
+            R_TRY(ncmContentMetaDatabaseRemove(std::addressof(db), std::addressof(key)));
+            R_TRY(ncmContentMetaDatabaseCommit(std::addressof(db)));
+            log_write("all done with this key\n\n");
+        }
+    }
+
+    log_write("done with keys\n");
+    R_SUCCEED();
+}
+
+Result Yati::RegisterNcasAndPushRecord(const CnmtCollection& cnmt, u32 latest_version_num) {
+    const auto app_id = ncm::GetAppId(cnmt.key);
+
+    // register all nca's
+    if (!cnmt.skipped) {
+        log_write("registering cnmt nca\n");
+        R_TRY(ncm::Register(std::addressof(cs), std::addressof(cnmt.content_id), std::addressof(cnmt.placeholder_id)));
+        log_write("registered cnmt nca\n");
+    }
+
+    for (auto& nca : cnmt.ncas) {
+        if (!nca.skipped && nca.type != NcmContentType_DeltaFragment) {
+            log_write("registering nca: %s\n", nca.name.c_str());
+            R_TRY(ncm::Register(std::addressof(cs), std::addressof(nca.content_id), std::addressof(nca.placeholder_id)));
+            log_write("registered nca: %s\n", nca.name.c_str());
+        }
+    }
+
+    log_write("register'd all ncas\n");
+
+    // build ncm meta and push to the database.
+    BufHelper buf{};
+    buf.write(std::addressof(cnmt.meta_header), sizeof(cnmt.meta_header));
+    buf.write(cnmt.extended_header.data(), cnmt.extended_header.size());
+    buf.write(std::addressof(cnmt.content_info), sizeof(cnmt.content_info));
+
+    for (auto& info : cnmt.infos) {
+        buf.write(std::addressof(info.info), sizeof(info.info));
+    }
+
+    pbox->NewTransfer("Updating ncm database"_i18n);
+    R_TRY(ncmContentMetaDatabaseSet(std::addressof(db), std::addressof(cnmt.key), buf.buf.data(), buf.tell()));
+    R_TRY(ncmContentMetaDatabaseCommit(std::addressof(db)));
+
+    // push record.
+    ncm::ContentStorageRecord content_storage_record{};
+    content_storage_record.key = cnmt.key;
+    content_storage_record.storage_id = storage_id;
+    pbox->NewTransfer("Pushing application record"_i18n);
+
+    R_TRY(ns::PushApplicationRecord(app_id, std::addressof(content_storage_record), 1));
+    if (hosversionAtLeast(6,0,0)) {
+        R_TRY(avmInitialize());
+        ON_SCOPE_EXIT(avmExit());
+
+        R_TRY(avmPushLaunchVersion(app_id, latest_version_num));
+    }
+    log_write("pushed\n");
+
+    R_SUCCEED();
+}
+
+Result InstallInternal(ui::ProgressBox* pbox, source::Base* source, const container::Collections& collections, const ConfigOverride& override) {
+    auto yati = std::make_unique<Yati>(pbox, source);
+    R_TRY(yati->Setup(override));
+
+    std::vector<TikCollection> tickets{};
+    R_TRY(yati->ParseTicketsIntoCollection(tickets, collections, true));
+
     std::vector<CnmtCollection> cnmts{};
     for (const auto& collection : collections) {
         log_write("found collection: %s\n", collection.name.c_str());
-        if (collection.name.ends_with(".cnmt.nca")) {
+        if (collection.name.ends_with(".cnmt.nca") || collection.name.ends_with(".cnmt.ncz")) {
             auto& cnmt = cnmts.emplace_back(NcaCollection{collection});
             cnmt.type = NcmContentType_Meta;
         }
@@ -1072,63 +1400,10 @@ Result InstallInternal(ui::ProgressBox* pbox, std::shared_ptr<source::Base> sour
 
         R_TRY(yati->InstallCnmtNca(tickets, cnmt, collections));
 
+        u32 latest_version_num;
         bool skip = false;
-        const auto app_id = ncm::GetAppId(cnmt.key);
-        bool has_records;
-        R_TRY(nsIsAnyApplicationEntityInstalled(app_id, &has_records));
-
-        // TODO: fix this when gamecard is inserted as it will only return records
-        // for the gamecard...
-        // may have to use ncm directly to get the keys, then parse that.
-        u32 latest_version_num = cnmt.key.version;
-        if (has_records) {
-            s32 meta_count{};
-            R_TRY(nsCountApplicationContentMeta(app_id, &meta_count));
-            R_UNLESS(meta_count > 0, 0x1);
-
-            std::vector<ncm::ContentStorageRecord> records(meta_count);
-            s32 count;
-            R_TRY(ns::ListApplicationRecordContentMeta(std::addressof(yati->ns_app), 0, app_id, records.data(), records.size(), &count));
-            R_UNLESS(count == records.size(), 0x1);
-
-            for (auto& record : records) {
-                log_write("found record: 0x%016lX type: %u version: %u\n", record.key.id, record.key.type, record.key.version);
-                log_write("cnmt record: 0x%016lX type: %u version: %u\n", cnmt.key.id, cnmt.key.type, cnmt.key.version);
-
-                if (record.key.id == cnmt.key.id && cnmt.key.version == record.key.version && yati->config.skip_if_already_installed) {
-                    log_write("skipping as already installed\n");
-                    skip = true;
-                }
-
-                // check if we are downgrading
-                if (cnmt.key.type == NcmContentMetaType_Patch) {
-                    if (cnmt.key.type == record.key.type && cnmt.key.version < record.key.version && !yati->config.allow_downgrade) {
-                        log_write("skipping due to it being lower\n");
-                        skip = true;
-                    }
-                } else {
-                    latest_version_num = std::max(latest_version_num, record.key.version);
-                }
-            }
-        }
-
-        // skip invalid types
-        if (!(cnmt.key.type & 0x80)) {
-            log_write("\tskipping: invalid: %u\n", cnmt.key.type);
-            skip = true;
-        } else if (yati->config.skip_base && cnmt.key.type == NcmContentMetaType_Application) {
-            log_write("\tskipping: [NcmContentMetaType_Application]\n");
-            skip = true;
-        } else if (yati->config.skip_patch && cnmt.key.type == NcmContentMetaType_Patch) {
-            log_write("\tskipping: [NcmContentMetaType_Application]\n");
-            skip = true;
-        } else if (yati->config.skip_addon && cnmt.key.type == NcmContentMetaType_AddOnContent) {
-            log_write("\tskipping: [NcmContentMetaType_AddOnContent]\n");
-            skip = true;
-        } else if (yati->config.skip_data_patch && cnmt.key.type == NcmContentMetaType_DataPatch) {
-            log_write("\tskipping: [NcmContentMetaType_DataPatch]\n");
-            skip = true;
-        }
+        R_TRY(yati->GetLatestVersion(cnmt, latest_version_num, skip));
+        R_TRY(yati->ShouldSkip(cnmt, skip));
 
         if (skip) {
             log_write("skipping install!\n");
@@ -1137,133 +1412,108 @@ Result InstallInternal(ui::ProgressBox* pbox, std::shared_ptr<source::Base> sour
 
         log_write("installing nca's\n");
         for (auto& nca : cnmt.ncas) {
-            if (nca.type == NcmContentType_Control) {
-                log_write("installing control nca\n");
-                R_TRY(yati->InstallControlNca(tickets, cnmt, nca));
+            R_TRY(yati->InstallNca(tickets, nca));
+        }
+
+        R_TRY(yati->ImportTickets(tickets));
+        R_TRY(yati->RemoveInstalledNcas(cnmt));
+        R_TRY(yati->RegisterNcasAndPushRecord(cnmt, latest_version_num));
+    }
+
+    log_write("success!\n");
+    R_SUCCEED();
+}
+
+Result InstallInternalStream(ui::ProgressBox* pbox, source::Base* source, container::Collections collections, const ConfigOverride& override) {
+    auto yati = std::make_unique<Yati>(pbox, source);
+    R_TRY(yati->Setup(override));
+
+    // not supported with stream installs (yet).
+    yati->config.skip_if_already_installed = false;
+    yati->config.convert_to_standard_crypto = false;
+    yati->config.lower_master_key = false;
+
+    std::vector<NcaCollection> ncas{};
+    std::vector<CnmtCollection> cnmts{};
+    std::vector<TikCollection> tickets{};
+
+    ON_SCOPE_EXIT(
+        for (const auto& cnmt : cnmts) {
+            ncmContentStorageDeletePlaceHolder(std::addressof(yati->cs), std::addressof(cnmt.placeholder_id));
+        }
+
+        for (const auto& nca : ncas) {
+            ncmContentStorageDeletePlaceHolder(std::addressof(yati->cs), std::addressof(nca.placeholder_id));
+        }
+    );
+
+    // fill ticket entries, the data will be filled later on.
+    R_TRY(yati->ParseTicketsIntoCollection(tickets, collections, false));
+
+    // sort based on lowest offset.
+    const auto sorter = [](const container::CollectionEntry& lhs, const container::CollectionEntry& rhs) -> bool {
+        return lhs.offset < rhs.offset;
+    };
+
+    std::ranges::sort(collections, sorter);
+
+    for (const auto& collection : collections) {
+        if (collection.name.ends_with(".nca") || collection.name.ends_with(".ncz")) {
+            auto& nca = ncas.emplace_back(NcaCollection{collection});
+            if (collection.name.ends_with(".cnmt.nca") || collection.name.ends_with(".cnmt.ncz")) {
+                auto& cnmt = cnmts.emplace_back(nca);
+                cnmt.type = NcmContentType_Meta;
+                R_TRY(yati->InstallCnmtNca(tickets, cnmt, collections));
             } else {
                 R_TRY(yati->InstallNca(tickets, nca));
             }
-        }
+        } else if (collection.name.ends_with(".tik") || collection.name.ends_with(".cert")) {
+            FsRightsId rights_id{};
+            keys::parse_hex_key(rights_id.c, collection.name.c_str());
+            const auto str = collection.name.substr(0, collection.name.length() - 4) + ".cert";
 
-        // log_write("exiting early :)\n");
-        // return 0;
+            auto entry = std::ranges::find_if(tickets, [&rights_id](auto& e){
+                return !std::memcmp(&rights_id, &e.rights_id, sizeof(rights_id));
+            });
 
-        for (auto& ticket : tickets) {
-            if (ticket.required) {
-                if (yati->config.skip_ticket) {
-                    log_write("WARNING: skipping ticket install, but it's required!\n");
-                } else {
-                    log_write("patching ticket\n");
-                    if (yati->config.patch_ticket) {
-                        R_TRY(es::PatchTicket(ticket.ticket, yati->keys, false));
-                    }
-                    log_write("installing ticket\n");
-                    R_TRY(es::ImportTicket(std::addressof(yati->es), ticket.ticket.data(), ticket.ticket.size(), ticket.cert.data(), ticket.cert.size()));
-                    ticket.required = false;
-                }
+            // this will never fail...but just in case.
+            R_UNLESS(entry != tickets.end(), Result_YatiCertNotFound);
+
+            u64 bytes_read;
+            if (collection.name.ends_with(".tik")) {
+                R_TRY(source->Read(entry->ticket.data(), collection.offset, entry->ticket.size(), &bytes_read));
+            } else {
+                R_TRY(source->Read(entry->cert.data(), collection.offset, entry->cert.size(), &bytes_read));
             }
         }
+    }
 
-        log_write("listing keys\n");
+    for (auto& cnmt : cnmts) {
+        // copy nca structs into cnmt.
+        for (auto& cnmt_nca : cnmt.ncas) {
+            auto it = std::ranges::find_if(ncas, [&cnmt_nca](auto& e){
+                return e.name == cnmt_nca.name;
+            });
 
-        // remove current entries (if any).
-        s32 db_list_total;
-        s32 db_list_count;
-        u64 id_min = cnmt.key.id;
-        u64 id_max = cnmt.key.id;
-        std::vector<NcmContentMetaKey> keys(1);
-
-        // if installing a patch, remove all previously installed patches.
-        if (cnmt.key.type == NcmContentMetaType_Patch) {
-            id_min = 0;
-            id_max = UINT64_MAX;
+            R_UNLESS(it != ncas.cend(), Result_YatiNczSectionNotFound);
+            const auto type = cnmt_nca.type;
+            cnmt_nca = *it;
+            cnmt_nca.type = type;
         }
 
-        for (size_t i = 0; i < std::size(NCM_STORAGE_IDS); i++) {
-            auto& cs = yati->ncm_cs[i];
-            auto& db = yati->ncm_db[i];
+        u32 latest_version_num;
+        bool skip = false;
+        R_TRY(yati->GetLatestVersion(cnmt, latest_version_num, skip));
+        R_TRY(yati->ShouldSkip(cnmt, skip));
 
-            std::vector<NcmContentMetaKey> keys(1);
-            R_TRY(ncmContentMetaDatabaseList(std::addressof(db), std::addressof(db_list_total), std::addressof(db_list_count), keys.data(), keys.size(), static_cast<NcmContentMetaType>(cnmt.key.type), app_id, id_min, id_max, NcmContentInstallType_Full));
-
-            if (db_list_total != keys.size()) {
-                keys.resize(db_list_total);
-                if (keys.size()) {
-                    R_TRY(ncmContentMetaDatabaseList(std::addressof(db), std::addressof(db_list_total), std::addressof(db_list_count), keys.data(), keys.size(), static_cast<NcmContentMetaType>(cnmt.key.type), app_id, id_min, id_max, NcmContentInstallType_Full));
-                }
-            }
-
-            for (auto& key : keys) {
-                log_write("found key: 0x%016lX type: %u version: %u\n", key.id, key.type, key.version);
-                NcmContentMetaHeader header;
-                u64 out_size;
-                log_write("trying to get from db\n");
-                R_TRY(ncmContentMetaDatabaseGet(std::addressof(db), std::addressof(key), std::addressof(out_size), std::addressof(header), sizeof(header)));
-                R_UNLESS(out_size == sizeof(header), Result_NcmDbCorruptHeader);
-                log_write("trying to list infos\n");
-
-                std::vector<NcmContentInfo> infos(header.content_count);
-                s32 content_info_out;
-                R_TRY(ncmContentMetaDatabaseListContentInfo(std::addressof(db), std::addressof(content_info_out), infos.data(), infos.size(), std::addressof(key), 0));
-                R_UNLESS(content_info_out == infos.size(), Result_NcmDbCorruptInfos);
-                log_write("size matches\n");
-
-                for (auto& info : infos) {
-                    R_TRY(ncm::Delete(std::addressof(cs), std::addressof(info.content_id)));
-                }
-
-                log_write("trying to remove it\n");
-                R_TRY(ncmContentMetaDatabaseRemove(std::addressof(db), std::addressof(key)));
-                R_TRY(ncmContentMetaDatabaseCommit(std::addressof(db)));
-                log_write("all done with this key\n\n");
-            }
+        if (skip) {
+            log_write("skipping install!\n");
+            continue;
         }
 
-        log_write("done with keys\n");
-
-        // register all nca's
-        log_write("registering cnmt nca\n");
-        R_TRY(ncm::Register(std::addressof(yati->cs), std::addressof(cnmt.content_id), std::addressof(cnmt.placeholder_id)));
-        log_write("registered cnmt nca\n");
-
-        for (auto& nca : cnmt.ncas) {
-            log_write("registering nca: %s\n", nca.name.c_str());
-            R_TRY(ncm::Register(std::addressof(yati->cs), std::addressof(nca.content_id), std::addressof(nca.placeholder_id)));
-            log_write("registered nca: %s\n", nca.name.c_str());
-        }
-
-        log_write("register'd all ncas\n");
-
-        {
-            BufHelper buf{};
-            buf.write(std::addressof(cnmt.header), sizeof(cnmt.header));
-            buf.write(cnmt.extended_header.data(), cnmt.extended_header.size());
-            buf.write(std::addressof(cnmt.content_info), sizeof(cnmt.content_info));
-
-            for (auto& info : cnmt.infos) {
-                buf.write(std::addressof(info.info), sizeof(info.info));
-            }
-
-            pbox->NewTransfer("Updating ncm databse"_i18n);
-            R_TRY(ncmContentMetaDatabaseSet(std::addressof(yati->db), std::addressof(cnmt.key), buf.buf.data(), buf.tell()));
-            R_TRY(ncmContentMetaDatabaseCommit(std::addressof(yati->db)));
-        }
-
-        {
-            ncm::ContentStorageRecord content_storage_record{};
-            content_storage_record.key = cnmt.key;
-            content_storage_record.storage_id = yati->storage_id;
-            pbox->NewTransfer("Pushing application record"_i18n);
-
-            R_TRY(ns::PushApplicationRecord(std::addressof(yati->ns_app), app_id, std::addressof(content_storage_record), 1));
-            if (hosversionAtLeast(6,0,0)) {
-                R_TRY(avmInitialize());
-                ON_SCOPE_EXIT(avmExit());
-
-                R_TRY(avmPushLaunchVersion(app_id, latest_version_num));
-            }
-            log_write("pushed\n");
-        }
+        R_TRY(yati->ImportTickets(tickets));
+        R_TRY(yati->RemoveInstalledNcas(cnmt));
+        R_TRY(yati->RegisterNcasAndPushRecord(cnmt, latest_version_num));
     }
 
     log_write("success!\n");
@@ -1272,35 +1522,48 @@ Result InstallInternal(ui::ProgressBox* pbox, std::shared_ptr<source::Base> sour
 
 } // namespace
 
-Result InstallFromFile(ui::ProgressBox* pbox, FsFileSystem* fs, const fs::FsPath& path) {
-    return InstallFromSource(pbox, std::make_shared<source::File>(fs, path), path);
-}
-
-Result InstallFromStdioFile(ui::ProgressBox* pbox, const fs::FsPath& path) {
-    return InstallFromSource(pbox, std::make_shared<source::Stdio>(path), path);
-}
-
-Result InstallFromSource(ui::ProgressBox* pbox, std::shared_ptr<source::Base> source, const fs::FsPath& path) {
-    if (R_SUCCEEDED(container::Nsp::Validate(source.get()))) {
-        log_write("found nsp\n");
-        return InstallFromContainer(pbox, std::make_unique<container::Nsp>(source));
-    } else if (R_SUCCEEDED(container::Xci::Validate(source.get()))) {
-        log_write("found xci\n");
-        return InstallFromContainer(pbox, std::make_unique<container::Xci>(source));
-    } else {
-        log_write("found unknown container\n");
-        R_THROW(Result_ContainerNotFound);
+Result InstallFromFile(ui::ProgressBox* pbox, fs::Fs* fs, const fs::FsPath& path, const ConfigOverride& override) {
+    auto source = std::make_unique<source::File>(fs, path);
+    R_TRY(source->GetOpenResult());
+    s64 source_size{-1};
+    if (R_FAILED(source->GetSize(&source_size))) {
+        source_size = -1;
     }
+    // auto source = std::make_unique<source::StreamFile>(fs, path, override); // enable for testing.
+    return InstallFromSource(pbox, source.get(), path, override, source_size);
 }
 
-Result InstallFromContainer(ui::ProgressBox* pbox, std::shared_ptr<container::Base> container) {
+Result InstallFromSource(ui::ProgressBox* pbox, source::Base* source, const fs::FsPath& path, const ConfigOverride& override, s64 source_size) {
+    const auto ext = std::strrchr(path.s, '.');
+    R_UNLESS(ext, Result_YatiContainerNotFound);
+
+    if (!strcasecmp(ext, ".msp")) {
+        return msp::Install(pbox, source, source_size);
+    }
+
+    std::unique_ptr<container::Base> container;
+    if (!strcasecmp(ext, ".nsp") || !strcasecmp(ext, ".nsz")) {
+        container = std::make_unique<container::Nsp>(source);
+    } else if (!strcasecmp(ext, ".xci") || !strcasecmp(ext, ".xcz")) {
+        container = std::make_unique<container::Xci>(source);
+    }
+
+    R_UNLESS(container, Result_YatiContainerNotFound);
+    return InstallFromContainer(pbox, container.get(), override);
+}
+
+Result InstallFromContainer(ui::ProgressBox* pbox, container::Base* container, const ConfigOverride& override) {
     container::Collections collections;
     R_TRY(container->GetCollections(collections));
-    return InstallFromCollections(pbox, container->GetSource(), collections);
+    return InstallFromCollections(pbox, container->GetSource(), collections, override);
 }
 
-Result InstallFromCollections(ui::ProgressBox* pbox, std::shared_ptr<source::Base> source, const container::Collections& collections) {
-    return InstallInternal(pbox, source, collections);
+Result InstallFromCollections(ui::ProgressBox* pbox, source::Base* source, const container::Collections& collections, const ConfigOverride& override) {
+    if (source->IsStream()) {
+        return InstallInternalStream(pbox, source, collections, override);
+    } else {
+        return InstallInternal(pbox, source, collections, override);
+    }
 }
 
 } // namespace sphaira::yati
